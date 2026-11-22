@@ -1,0 +1,14 @@
+{"file":".trellis/spec/engineering/architecture.md","reason":"Check the single production module and contract ownership."}
+{"file":".trellis/spec/engineering/data-contracts.md","reason":"Check cache, SQLite URI, session path, and payload state transitions."}
+{"file":".trellis/spec/engineering/errors-and-logging.md","reason":"Check failure preservation and retry boundaries."}
+{"file":".trellis/spec/engineering/testing.md","reason":"Check cross-platform boundary tests and isolated resources."}
+{"file":".trellis/spec/build/dependencies.md","reason":"Check Cargo target dependencies and lockfile consistency."}
+{"file":".trellis/spec/build/runtime-artifacts.md","reason":"Check atomic runtime artifacts and cleanup."}
+{"file":".trellis/spec/guides/agent-coordination.md","reason":"Check ownership and review scope."}
+{"file":".trellis/spec/guides/planning.md","reason":"Check executable task conditions."}
+{"file":".trellis/spec/guides/tool-use.md","reason":"Check safe file operations and cleanup."}
+{"file":".trellis/spec/guides/writing.md","reason":"Check task documents and comments for STE."}
+{"file":".trellis/tasks/11-22-network-metrics-refactor/research/local-context-and-agy-transport.md","reason":"Check ccline input and bridge compatibility."}
+{"file":".trellis/tasks/11-22-network-metrics-refactor/research/db-readers-cc-switch-vs-agent-speed.md","reason":"Check SQLite WAL and telemetry formulas."}
+{"file":".trellis/tasks/11-22-network-metrics-refactor/research/cross-platform-contracts.md","reason":"Check Windows and Linux path, URI, and ccline contracts."}
+{"file":".trellis/tasks/11-22-network-metrics-refactor/research/windows-and-wsl-env.md","reason":"Check Windows MSVC, WSL, and macOS target builds."}

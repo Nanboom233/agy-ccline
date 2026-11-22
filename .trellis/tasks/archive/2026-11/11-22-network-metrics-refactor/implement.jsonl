@@ -1,0 +1,14 @@
+{"file":".trellis/spec/engineering/architecture.md","reason":"Keep one owner for the executable contract."}
+{"file":".trellis/spec/engineering/data-contracts.md","reason":"Validate SQLite, JSON, URI, and cache states at their boundaries."}
+{"file":".trellis/spec/engineering/errors-and-logging.md","reason":"Keep failed database reads separate from stale cache data."}
+{"file":".trellis/spec/engineering/testing.md","reason":"Use real CLI boundaries and isolated temporary paths across platforms."}
+{"file":".trellis/spec/build/dependencies.md","reason":"Keep target SQLite features and lockfile consistent."}
+{"file":".trellis/spec/build/runtime-artifacts.md","reason":"Publish runtime files with complete atomic writes."}
+{"file":".trellis/spec/guides/agent-coordination.md","reason":"Keep implementation and review ownership separate."}
+{"file":".trellis/spec/guides/planning.md","reason":"Keep the execution plan tied to paths and acceptance."}
+{"file":".trellis/spec/guides/tool-use.md","reason":"Use file tools and platform-appropriate cleanup."}
+{"file":".trellis/spec/guides/writing.md","reason":"Use strict Simplified Technical English in task documents."}
+{"file":".trellis/tasks/11-22-network-metrics-refactor/research/local-context-and-agy-transport.md","reason":"Use the ccline bridge and input contracts."}
+{"file":".trellis/tasks/11-22-network-metrics-refactor/research/db-readers-cc-switch-vs-agent-speed.md","reason":"Use the SQLite and protobuf field contracts."}
+{"file":".trellis/tasks/11-22-network-metrics-refactor/research/cross-platform-contracts.md","reason":"Use upstream Windows and Linux path, URI, and release contracts."}
+{"file":".trellis/tasks/11-22-network-metrics-refactor/research/windows-and-wsl-env.md","reason":"Use verified Windows MSVC, WSL, and macOS build environments."}
