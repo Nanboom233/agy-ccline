@@ -1,0 +1,16 @@
+{"file": ".trellis/spec/engineering/architecture.md", "reason": "Verify single ownership across main/git/pr/metrics/db, one-way imports, and zero bloat"}
+{"file": ".trellis/spec/engineering/data-contracts.md", "reason": "Verify boundary validation for stdin JSON, CLI args, .git/worktree metadata, PR cache JSON, and bridge JSON"}
+{"file": ".trellis/spec/engineering/errors-and-logging.md", "reason": "Verify failure isolation, SQLITE_BUSY retention, bounded worker timeouts, and credential safety"}
+{"file": ".trellis/spec/engineering/testing.md", "reason": "Verify observable contract tests, temp isolation, zero production test hooks, and no source scanning"}
+{"file": ".trellis/spec/build/dependencies.md", "reason": "Verify Cargo.toml/Cargo.lock remain dependency-minimal with zero unsafe"}
+{"file": ".trellis/spec/build/runtime-artifacts.md", "reason": "Verify atomic cache/bridge writes and zero host artifact leaks"}
+{"file": ".trellis/spec/guides/writing.md", "reason": "Verify Simplified Technical English comments and contract accuracy"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/claude-code-statusline-contract.md", "reason": "Cross-check emitted Claude Code fields including worktree.* and pr.* against official schema"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/deep-field-audit-agy1516.md", "reason": "Cross-check raw agy field assumptions and local DB formulas"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/design-review-and-agy-exitcode.md", "reason": "Verify agy exit-code handling and Git/metrics/effort edge cases"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/async-pr-and-worktree-design-check.md", "reason": "Verify detached worker pipe/process-group isolation, File::try_lock anti-stampede, and gh/glab state rules"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/auth-precheck-and-before-after.md", "reason": "Verify offline CLI/auth precheck caching and ccline rendering compatibility"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/git-state-pr-cache-probe.md", "reason": "Verify Git-state PR cache invalidation across commit, push, fetch, packed-refs, and linked worktrees"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/bloat-and-merge-audit.md", "reason": "Verify pr->git merge, over-defense removal, bug fixes, and preserved test coverage"}
+
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/perf-audit-summary.md", "reason": "Verify dual-engine performance fixes, bounded stdout/CLI drains, zero-length WAL immutable path, lazy git_token, and plan corrections"}

@@ -1,0 +1,18 @@
+{"file": ".trellis/spec/engineering/architecture.md", "reason": "Single contract ownership, cohesive module boundaries, one-way imports, no speculative layers"}
+{"file": ".trellis/spec/engineering/data-contracts.md", "reason": "External stdin, .git, and PR CLI JSON boundary validation; preserve missing vs unknown vs error states"}
+{"file": ".trellis/spec/engineering/errors-and-logging.md", "reason": "Preserve observed failures, silent non-fatal cache/bridge boundary, never leak credentials"}
+{"file": ".trellis/spec/engineering/testing.md", "reason": "Assert observable boundary contracts with isolated temp paths, synthetic data, and zero production test hooks"}
+{"file": ".trellis/spec/build/dependencies.md", "reason": "Zero new Cargo dependencies constraint"}
+{"file": ".trellis/spec/guides/writing.md", "reason": "Simplified Technical English for comments and task documentation"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/claude-code-statusline-contract.md", "reason": "Official Claude Code statusLine stdin JSON schema and execution contract"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/agy-statusline-command-args.md", "reason": "Verified agy statusLine.command sh -c invocation and ExpandHome rules"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/deep-field-audit-agy1516.md", "reason": "Verified raw agy StatusLineData structs and local DB field truth audit"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/context-git-and-ccline-actions.md", "reason": "total_input_tokens calculation, direct .git benchmark, and ccline behavior inventory"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/design-review-and-agy-exitcode.md", "reason": "Verified agy 30-failure disablement behavior and Git/metrics/test edge-case review"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/pr-and-worktree-feasibility.md", "reason": "Verified worktree.* .git file layout and pr.* schema across Claude Code docs and ccline"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/async-pr-and-worktree-design-check.md", "reason": "Verified agy detached worker survival, File::try_lock, gh/glab JSON mappings, and bare/detached worktree edge cases"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/auth-precheck-and-before-after.md", "reason": "Verified offline gh auth token --no-refresh precheck, host-level negative auth/missing-CLI caching, and real ccline rendering diff"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/git-state-pr-cache-probe.md", "reason": "Verified exact .git ref and per-worktree FETCH_HEAD signals for Git-state-driven PR cache invalidation"}
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/bloat-and-merge-audit.md", "reason": "Verified line-by-line audit of pr->git merge plan, over-defense cuts, confirmed bugs, and test deduplication"}
+
+{"file": ".trellis/tasks/11-25-generic-statusline-claude-parity/research/perf-audit-summary.md", "reason": "Dual-engine performance audit findings, SQLite UNION ALL/streaming/zero-WAL fixes, bounded drain deadlines, lazy git_token, and plan corrections"}
