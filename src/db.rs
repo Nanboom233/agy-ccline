@@ -1,33 +1,31 @@
+//! Reads session planner rows and checkpoints from SQLite databases without writes.
+//!
+//! Provides read-only and conditional immutable-mode access to `steps` tables, decodes
+//! protobuf metadata for token usage and timestamps, and classifies `SQLITE_BUSY` errors
+//! so callers can keep existing bridge state.
 use rusqlite::{Connection, ErrorCode, OpenFlags, Result};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
-// Decoded timestamps and usage counters from one planner metadata blob.
 #[derive(Default)]
 pub(crate) struct StepMetadata {
-    // Created, viewable, and finished times in Unix milliseconds.
+    /// Created, viewable, and finished times in Unix milliseconds.
     pub(crate) timestamps_ms: [Option<i64>; 3],
-    // Input, output, cached, thinking, and response token counts.
+    /// Input, output, cached, thinking, and response token counts.
     pub(crate) usage: [u64; 5],
 }
 
-// An ordered planner row or checkpoint, including rows without usable metadata.
 pub(crate) struct Step {
+    /// `true` for planner rows, `false` for checkpoints.
     pub(crate) planner: bool,
-    // Planner status is 3 or 8. Checkpoints use zero.
+    /// Planner status is `3` or `8`. Checkpoints use `0`.
     pub(crate) status: i64,
     pub(crate) metadata: Option<StepMetadata>,
 }
 
-// One read-only scan and the latest database or WAL modification time in Unix milliseconds.
-pub(crate) struct SessionData {
-    pub(crate) modified_ms: i64,
-    pub(crate) steps: Vec<Step>,
-}
-
-// Require metadata.is_file() to reject an existing FIFO or device node before database or WAL access.
+/// Returns metadata for a regular file, `None` when absent, or `InvalidPath` for non-regular entries.
 fn inspect_file(path: &Path) -> Result<Option<fs::Metadata>> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => Ok(Some(metadata)),
@@ -36,8 +34,7 @@ fn inspect_file(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
-// Build an immutable SQLite file URI from a relative or absolute UTF-8 path.
-// Normalize Windows paths. Encode literal Unix backslashes as %5C.
+/// Builds a `?immutable=1` SQLite file URI, normalizing Windows paths and encoding literal Unix backslashes as `%5C`.
 fn build_immutable_sqlite_uri(path: &Path) -> Option<String> {
     let absolute = std::path::absolute(path).ok()?;
     let raw = absolute.to_str()?;
@@ -68,8 +65,7 @@ fn build_immutable_sqlite_uri(path: &Path) -> Option<String> {
     Some(format!("{prefix}{encoded}?immutable=1"))
 }
 
-// Read one unsigned LEB128 value from the byte cursor.
-// Reject truncated values and any tenth byte greater than one.
+/// Reads one unsigned LEB128 varint, rejecting truncation and tenth bytes above `1`.
 fn decode_varint(cursor: &mut &[u8]) -> Option<u64> {
     let mut value = 0;
     for shift in (0..70).step_by(7) {
@@ -83,8 +79,7 @@ fn decode_varint(cursor: &mut &[u8]) -> Option<u64> {
     None
 }
 
-// Decode one protobuf field across wire types 0, 1, 2, and 5 without an allocation.
-// Reject field zero and truncated data.
+/// Decodes one protobuf field for wire types `0`, `1`, `2`, and `5`, borrowing wire-type `2` slices from `cursor`.
 fn decode_proto_field<'a>(cursor: &mut &'a [u8]) -> Option<(u64, u8, u64, &'a [u8])> {
     let key = decode_varint(cursor)?;
     (key >> 3 != 0).then_some(())?;
@@ -104,10 +99,7 @@ fn decode_proto_field<'a>(cursor: &mut &'a [u8]) -> Option<(u64, u8, u64, &'a [u
     Some((key >> 3, wire_type, number, bytes))
 }
 
-// The blob uses the CortexStepMetadata message format.
-// Read the byte slice directly without a buffer copy.
-// Decode timestamp fields 1, 6, and 7 and usage field 9.
-// Return None for malformed protobuf data or timestamp overflow.
+/// Decodes `CortexStepMetadata` timestamp fields `1`, `6`, `7` and usage field `9` without copying `blob`.
 fn decode_step_metadata(mut blob: &[u8]) -> Option<StepMetadata> {
     let mut metadata = StepMetadata::default();
     while !blob.is_empty() {
@@ -127,9 +119,10 @@ fn decode_step_metadata(mut blob: &[u8]) -> Option<StepMetadata> {
         if field_id == 9 {
             metadata.usage = [values[2], values[3], values[5], values[9], values[10]];
         } else {
-            let timestamp = (values[1] as i64)
+            let timestamp = i64::try_from(values[1])
+                .ok()?
                 .checked_mul(1000)?
-                .checked_add(values[2] as i64 / 1_000_000)?;
+                .checked_add(i64::try_from(values[2]).ok()? / 1_000_000)?;
             let index = match field_id {
                 1 => 0,
                 id => id as usize - 5,
@@ -140,7 +133,7 @@ fn decode_step_metadata(mut blob: &[u8]) -> Option<StepMetadata> {
     Some(metadata)
 }
 
-// Identify SQLITE_BUSY and SQLITE_LOCKED so callers can preserve the existing bridge.
+/// Checks whether `error` is `SQLITE_BUSY` or `SQLITE_LOCKED`.
 pub(crate) fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
     matches!(
         error.sqlite_error_code(),
@@ -148,12 +141,18 @@ pub(crate) fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
-// Read planner rows and checkpoints in index order, without database writes or lock waits.
-// Return None only when both database files are absent.
-// Use immutable mode when no WAL exists.
-// After a non-busy failure with an empty WAL snapshot, retry immutably only if the WAL opens and still reads empty.
-// Get modification times from the same file metadata snapshots.
-pub(crate) fn read_session_database(path: &Path, wal_path: &Path) -> Result<Option<SessionData>> {
+/// Streams planner rows and checkpoints in `idx` order into a caller accumulator.
+///
+/// The initial read uses immutable mode only when no WAL file exists. When a non-busy read
+/// fails against a zero-byte WAL snapshot, retries immutably only after confirming the WAL
+/// still reads empty, calling `init` fresh so retries never leak partial state. Returns
+/// `Ok(None)` when both database and WAL files are absent.
+pub(crate) fn fold_session_steps<T>(
+    path: &Path,
+    wal_path: &Path,
+    init: impl Fn(i64) -> T,
+    mut fold: impl FnMut(&mut T, Step),
+) -> Result<Option<T>> {
     let db_metadata = inspect_file(path)?;
     let wal_metadata = inspect_file(wal_path)?;
     if db_metadata.is_none() && wal_metadata.is_none() {
@@ -164,13 +163,14 @@ pub(crate) fn read_session_database(path: &Path, wal_path: &Path) -> Result<Opti
     let modified_ms = [&db_metadata]
         .into_iter()
         .chain(wal_metadata.as_ref())
-        .try_fold(Duration::ZERO, |latest, metadata| {
-            Some(latest.max(metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?))
-        })
+        .filter_map(|metadata| metadata.modified().ok())
+        .filter_map(|time| time.duration_since(UNIX_EPOCH).ok())
+        .max()
         .and_then(|time| i64::try_from(time.as_millis()).ok())
         .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
+
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let read = |immutable| -> Result<Vec<Step>> {
+    let read = |immutable: bool, fold: &mut dyn FnMut(&mut T, Step)| -> Result<T> {
         let connection = if immutable {
             let uri = build_immutable_sqlite_uri(path)
                 .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
@@ -179,15 +179,23 @@ pub(crate) fn read_session_database(path: &Path, wal_path: &Path) -> Result<Opti
             Connection::open_with_flags(path, flags)?
         };
         connection.busy_timeout(Duration::ZERO)?;
+        // Memory-map up to 1 GiB to avoid per-page pread syscalls. SQLite clamps the
+        // value on unsupported systems and never fails here, but stay tolerant anyway.
+        connection
+            .query_row("PRAGMA mmap_size = 1073741824", [], |_| Ok(()))
+            .ok();
         // Select step_type 15 planners with status 3 or 8 and step_type 23 checkpoints.
         // CASE limits decoded metadata to 1 MiB without dropping NULL or oversized planner rows.
         // Keep these rows so completed turns still clear the latest-miss marker.
+        // UNION ALL uses index merge order instead of a temporary B-tree sort.
         let mut statement = connection.prepare(
-            "SELECT idx, step_type, status, CASE WHEN step_type = 15 AND length(metadata) <= 1048576 THEN metadata END FROM steps WHERE ((step_type = 15 AND status IN (3, 8)) OR step_type = 23) ORDER BY idx",
+            "SELECT idx, step_type, status, CASE WHEN length(metadata) <= 1048576 THEN metadata END FROM steps WHERE step_type = 15 AND status IN (3, 8) UNION ALL SELECT idx, step_type, status, NULL FROM steps WHERE step_type = 23 ORDER BY idx",
         )?;
-        let rows = statement.query_map([], |row| {
+        let mut rows = statement.query([])?;
+        let mut accumulator = init(modified_ms);
+        while let Some(row) = rows.next()? {
             let planner = row.get::<_, i64>(1)? == 15;
-            Ok(Step {
+            let step = Step {
                 planner,
                 status: if planner { row.get(2)? } else { 0 },
                 metadata: if planner {
@@ -198,12 +206,14 @@ pub(crate) fn read_session_database(path: &Path, wal_path: &Path) -> Result<Opti
                 } else {
                     None
                 },
-            })
-        })?;
-        rows.collect()
+            };
+            fold(&mut accumulator, step);
+        }
+        Ok(accumulator)
     };
-    let result = read(wal_metadata.is_none());
-    let steps = match result {
+
+    let result = read(wal_metadata.is_none(), &mut fold);
+    let accumulator = match result {
         Err(error)
             if wal_metadata
                 .as_ref()
@@ -216,11 +226,11 @@ pub(crate) fn read_session_database(path: &Path, wal_path: &Path) -> Result<Opti
                 .map_err(|_| rusqlite::Error::InvalidPath(wal_path.to_path_buf()))?;
             let mut byte = [0];
             match wal.read(&mut byte) {
-                Ok(0) => read(true)?,
+                Ok(0) => read(true, &mut fold)?,
                 _ => return Err(error),
             }
         }
         result => result?,
     };
-    Ok(Some(SessionData { modified_ms, steps }))
+    Ok(Some(accumulator))
 }
