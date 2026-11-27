@@ -6,7 +6,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 struct Fixture {
     home: PathBuf,
@@ -69,21 +71,9 @@ left = [
             true => "ccline.exe",
             false => "ccline",
         };
-        #[cfg(windows)]
-        let host_home = std::env::var_os("USERPROFILE");
-        #[cfg(not(windows))]
-        let host_home = std::env::var_os("HOME");
-        let host_ccline = PathBuf::from(host_home.filter(|value| !value.is_empty()).unwrap())
-            .join(".claude")
-            .join("ccline")
-            .join(executable);
-        assert!(host_ccline.is_file(), "{}", host_ccline.display());
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&host_ccline, ccline.join(executable)).unwrap();
-        #[cfg(windows)]
-        if std::os::windows::fs::symlink_file(&host_ccline, ccline.join(executable)).is_err() {
-            fs::copy(&host_ccline, ccline.join(executable)).unwrap();
-        }
+        let test_ccline = std::env::var_os("CCLINE_TEST_BIN")
+            .expect("Set CCLINE_TEST_BIN to a ccline binary in a temporary directory.");
+        fs::copy(test_ccline, ccline.join(executable)).unwrap();
         Self {
             home,
             ccline,
@@ -139,6 +129,7 @@ left = [
         command.env("HOME", &self.home);
         command
             .env("COLUMNS", "1")
+            .env("CCLINE_HOME", &self.ccline)
             .current_dir(&self.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -320,33 +311,30 @@ fn active_wal_metrics_and_filtered_input() {
     assert_eq!(adapted["effort"]["level"], "high");
     assert_eq!(adapted["cost"]["total_cost_usd"], 0.42);
     assert_eq!(adapted["session_name"], "Fixture session");
-    let state_path = fixture.ccline.join("state/agy/fixture-session.json");
-    let mut legacy = read_json(&state_path);
-    for key in [
-        "total_output",
-        "replay_base",
-        "replay_idx",
-        "in_flight_ttft",
-        "bridge_context",
-    ] {
-        legacy.as_object_mut().unwrap().remove(key);
-    }
-    fs::write(&state_path, legacy.to_string()).unwrap();
     assert!(fixture.render(&input).contains("420k used"));
-    let migrated = read_json(&state_path);
-    assert_eq!(
-        (
-            migrated["requests"].as_u64(),
-            migrated["total_output"].as_u64()
-        ),
-        (Some(2), Some(300))
-    );
+    assert_eq!(adapted["prompt_cache"]["requests"], 2);
     conn.execute("INSERT INTO steps VALUES (3, 23, 3, NULL)", [])
         .unwrap();
     assert!(fixture.render(&input).contains("just missed 420k"));
-    add_raw_step(&conn, 4, vec![0x0a, 5, 1]);
+    conn.execute("INSERT INTO steps VALUES (4, 15, 3, NULL)", [])
+        .unwrap();
     assert!(!fixture.render(&input).contains("just missed"));
-    assert_eq!(read_json(&state_path)["last_miss"][2], false);
+    conn.execute(
+        "UPDATE steps SET metadata = ?1 WHERE idx = 4",
+        [vec![0x0a_u8, 5, 1]],
+    )
+    .unwrap();
+    assert!(!fixture.render(&input).contains("just missed"));
+    let mut oversized = encode_step(fixture.now_ms, 100, 900, 900, false);
+    oversized.extend(std::iter::repeat_n([0x50, 0], 524288).flatten());
+    conn.execute("UPDATE steps SET metadata = ?1 WHERE idx = 4", [oversized])
+        .unwrap();
+    let text = fixture.render(&input);
+    assert!(!text.contains("just missed"), "{text}");
+    assert!(
+        text.contains("50 tok/s") && text.contains("420k used"),
+        "{text}"
+    );
     add_step(&conn, 5, fixture.now_ms, 420000, 0, 0, false);
     let text = fixture.render(&input);
     assert!(text.contains("1.2s") && !text.contains("tok/s"), "{text}");
@@ -355,88 +343,208 @@ fn active_wal_metrics_and_filtered_input() {
     assert_eq!(turn["output_tokens"], 0);
     assert_eq!(turn["ttft_ms"], 1250);
     assert!(turn["tps"].is_null());
-    let state_time = modified(&state_path);
+    let bridge_time = modified(&bridge_path);
     fixture.render(&input);
-    assert_eq!(modified(&state_path), state_time);
+    assert_eq!(modified(&bridge_path), bridge_time);
+    assert!(!fixture.ccline.join("state/agy").exists());
 }
 
 #[test]
-fn generating_statuses_show_ttft_then_complete_without_later_turns() {
-    for status in [2, 8] {
+fn streaming_first_turn_shows_ttft_then_exact_speed_at_completion() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(true);
+    let input = fixture.input("Gemini Fixture");
+    let bridge = fixture.ccline.join("bridge/fixture-session.json");
+    conn.execute(
+        "INSERT INTO steps VALUES (1, 15, 8, ?1)",
+        [encode_timestamps(&[
+            (1, fixture.now_ms - 3250),
+            (6, fixture.now_ms - 2000),
+        ])],
+    )
+    .unwrap();
+    let text = fixture.render(&input);
+    assert!(text.contains("1.2s") && !text.contains("tok/s"), "{text}");
+    assert_eq!(
+        read_json(&bridge)["turn"],
+        json!({"model": "Gemini Fixture", "ttft_ms": 1250, "tps": null})
+    );
+    conn.execute(
+        "UPDATE steps SET status = 3, metadata = ?1 WHERE idx = 1",
+        [encode_step(fixture.now_ms, 1000, 99000, 200, false)],
+    )
+    .unwrap();
+    let text = fixture.render(&input);
+    assert!(
+        text.contains("1.2s") && text.contains("100 tok/s") && text.contains("1.2k used"),
+        "{text}"
+    );
+    assert_eq!(
+        read_json(&bridge)["context"]["categories"][3]["tokens"],
+        1200
+    );
+    let turn = &read_json(&bridge)["turn"];
+    assert_eq!(turn["ttft_ms"], 1250);
+    assert_eq!(turn["tps"], 100.0);
+    assert_eq!(turn["output_tokens"], 200);
+}
+
+#[test]
+fn streaming_speed_uses_up_to_three_recent_measured_turns() {
+    for count in 1..=4 {
         let fixture = Fixture::new();
         let conn = fixture.database(true);
-        let input = fixture.input("Gemini Fixture");
-        let state = fixture.ccline.join("state/agy/fixture-session.json");
-        let bridge = fixture.ccline.join("bridge/fixture-session.json");
+        let mut expected_tokens = 0;
+        let mut expected_duration = 0;
+        for index in 1..=count {
+            let finished = fixture.now_ms - (count - index + 1) * 10_000;
+            let stream_ms = index * 1000;
+            let output = (index * index * 100) as u64;
+            let mut metadata = encode_step(finished, 100, 900, output, false);
+            metadata.extend(encode_timestamps(&[
+                (1, finished - stream_ms - 1250),
+                (6, finished - stream_ms),
+            ]));
+            add_raw_step(&conn, index, metadata);
+            if index > count - 3 {
+                expected_tokens += output;
+                expected_duration += stream_ms;
+            }
+        }
+        // A short turn and a zero-output turn do not replace measured turns.
+        let mut short = encode_step(fixture.now_ms - 2000, 100, 900, 9000, false);
+        short.extend(encode_timestamps(&[(6, fixture.now_ms - 2050)]));
+        add_raw_step(&conn, count + 1, short);
+        add_step(&conn, count + 2, fixture.now_ms - 1000, 100, 900, 0, false);
         conn.execute(
-            "INSERT INTO steps VALUES (1, 15, ?1, ?2)",
+            "INSERT INTO steps VALUES (?1, 15, 8, ?2)",
             params![
-                status,
-                encode_timestamps(&[(1, fixture.now_ms - 3250), (6, fixture.now_ms - 2000)])
+                count + 3,
+                encode_timestamps(&[(1, fixture.now_ms - 2500), (6, fixture.now_ms - 1000)])
             ],
         )
         .unwrap();
-        let text = fixture.render(&input);
-        assert!(text.contains("1.2s") && !text.contains("tok/s"), "{text}");
-        let streaming = read_json(&state);
-        assert_eq!(streaming["requests"], 0);
-        assert_eq!(streaming["last_idx"], -1);
-        assert_eq!(streaming["bridge_context"][2], 131072);
-        assert_eq!(
-            read_json(&bridge)["turn"],
-            json!({"model": "Gemini Fixture", "ttft_ms": 1250})
-        );
-        conn.execute(
-            "UPDATE steps SET status = 3, metadata = ?1 WHERE idx = 1",
-            [encode_step(fixture.now_ms, 1000, 99000, 200, false)],
-        )
-        .unwrap();
-        let text = fixture.render(&input);
-        assert!(
-            text.contains("1.2s") && text.contains("100 tok/s") && text.contains("1.2k used"),
-            "{text}"
-        );
-        let completed = read_json(&state);
-        assert_eq!(completed["requests"], 1);
-        assert_eq!(completed["last_idx"], 1);
-        assert_eq!(completed["bridge_context"][2], 1200);
-        assert!(completed["in_flight_ttft"].is_null());
-        let turn = &read_json(&bridge)["turn"];
-        assert_eq!(turn["ttft_ms"], 1250);
-        assert_eq!(turn["tps"], 100.0);
-        assert_eq!(turn["output_tokens"], 200);
+        let text = fixture.render(&fixture.input("Gemini Fixture"));
+        let expected = expected_tokens as f64 * 1000.0 / expected_duration as f64;
+        assert!(text.contains(&format!("{expected:.0} tok/s")), "{text}");
+        assert!(!text.contains('~'));
+        let turn = &read_json(fixture.ccline.join("bridge/fixture-session.json"))["turn"];
+        assert!((turn["tps"].as_f64().unwrap() - expected).abs() < 1e-10);
+        assert_eq!(turn["ttft_ms"], 1500);
+        assert!(turn["ended_at"].is_null());
     }
 }
 
 #[test]
-fn streaming_rows_replay_only_the_uncommitted_suffix_in_event_order() {
+fn streaming_speed_expires_after_ten_minutes_or_five_minutes_without_writes() {
+    for (old_turn, stale_files) in [(true, false), (false, true)] {
+        let fixture = Fixture::new();
+        let conn = fixture.database(false);
+        let age = if old_turn { 601_000 } else { 10_000 };
+        add_step(&conn, 1, fixture.now_ms - age, 100, 900, 100, false);
+        conn.execute(
+            "INSERT INTO steps VALUES (2, 15, 8, ?1)",
+            [encode_timestamps(&[
+                (1, fixture.now_ms - 2500),
+                (6, fixture.now_ms - 1000),
+            ])],
+        )
+        .unwrap();
+        drop(conn);
+        let db = fixture.conversations.join("fixture-session.db");
+        if stale_files {
+            fs::File::options()
+                .write(true)
+                .open(&db)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(301))
+                .unwrap();
+        }
+        let input = fixture.input("Gemini Fixture");
+        let text = fixture.render(&input);
+        assert!(text.contains("1.5s") && !text.contains("tok/s"), "{text}");
+        assert!(
+            read_json(fixture.ccline.join("bridge/fixture-session.json"))["turn"]["tps"].is_null()
+        );
+        if stale_files {
+            // A recent WAL modification keeps the estimate active when the database file is old.
+            fs::write(fixture.conversations.join("fixture-session.db-wal"), []).unwrap();
+            assert!(fixture.render(&input).contains("50 tok/s"));
+        }
+    }
+}
+
+#[test]
+fn completed_speed_requires_one_hundred_milliseconds_and_zero_output_clears_it() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(true);
+    let input = fixture.input("Gemini Fixture");
+    let bridge = fixture.ccline.join("bridge/fixture-session.json");
+    for (index, stream_ms, output, expected) in [
+        (1, 99, 100, None),
+        (2, 100, 100, Some(1000.0)),
+        (3, 99, 900, Some(1000.0)),
+        (4, 99, 0, None),
+        (5, 100, 200, Some(2000.0)),
+    ] {
+        let finished = fixture.now_ms - (6 - index) * 1000;
+        let mut metadata = encode_step(finished, 100, 900, output, false);
+        metadata.extend(encode_timestamps(&[
+            (1, finished - stream_ms - 1250),
+            (6, finished - stream_ms),
+        ]));
+        add_raw_step(&conn, index, metadata);
+        let text = fixture.render(&input);
+        assert_eq!(read_json(&bridge)["turn"]["tps"], json!(expected));
+        assert_eq!(text.contains("tok/s"), expected.is_some(), "{text}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn child_exit_returns_two_lines_before_inherited_stdout_closes() {
+    let fixture = Fixture::new();
+    let executable = fixture.ccline.join("ccline");
+    fs::write(
+        &executable,
+        "#!/bin/sh\ncat >/dev/null\nsleep 2 &\nprintf 'first line\\nsecond line\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    let start = Instant::now();
+    let text = fixture.render(&fixture.input("Gemini Fixture"));
+    assert_eq!(text, "first line\nsecond line\n");
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn streaming_rows_recalculate_totals_and_checkpoint_misses_in_event_order() {
     for prefix in [false, true] {
         let fixture = Fixture::new();
         let conn = fixture.database(true);
         let input = fixture.input("Gemini Fixture");
-        let state_path = fixture.ccline.join("state/agy/fixture-session.json");
         let bridge_path = fixture.ccline.join("bridge/fixture-session.json");
         if prefix {
             add_step(&conn, 1, fixture.now_ms - 10000, 0, 100000, 100, false);
         }
-        let check = |requests, output, last_idx, misses| {
-            let state = read_json(&state_path);
-            assert_eq!(state["requests"], requests);
-            assert_eq!(state["total_output"], output);
-            assert_eq!(state["last_idx"], last_idx);
-            assert_eq!(state["misses"], misses);
-            state
+        let check = |requests, used, misses| {
+            let text = fixture.render(&input);
+            assert_eq!(text.contains("% hit"), requests > 1, "{text}");
+            assert_eq!(text.contains("missed"), misses > 0, "{text}");
+            assert_eq!(
+                read_json(&bridge_path)["context"]["categories"][3]["tokens"],
+                used
+            );
         };
         let base_requests = u64::from(prefix);
         let base_output = base_requests * 100;
-        let cursor = if prefix { 1 } else { -1 };
         conn.execute(
-            "INSERT INTO steps VALUES (2, 15, 2, ?1)",
+            "INSERT INTO steps VALUES (2, 15, 8, ?1)",
             [encode_timestamps(&[(1, fixture.now_ms - 5000)])],
         )
         .unwrap();
         fixture.render(&input);
-        assert!(check(base_requests, base_output, cursor, 0)["in_flight_ttft"].is_null());
+        check(base_requests, if prefix { 100 } else { 131072 }, 0);
         conn.execute(
             "UPDATE steps SET status = 8, metadata = ?1 WHERE idx = 2",
             [encode_timestamps(&[
@@ -446,45 +554,29 @@ fn streaming_rows_replay_only_the_uncommitted_suffix_in_event_order() {
         )
         .unwrap();
         let text = fixture.render(&input);
-        assert!(text.contains("2.5s") && !text.contains("tok/s"), "{text}");
-        assert_eq!(
-            check(base_requests, base_output, cursor, 0)["in_flight_ttft"],
-            2500
-        );
+        assert!(text.contains("2.5s"), "{text}");
+        assert_eq!(text.contains("50 tok/s"), prefix, "{text}");
+        check(base_requests, if prefix { 100 } else { 131072 }, 0);
         assert_eq!(
             read_json(&bridge_path)["turn"],
-            json!({"model": "Gemini Fixture", "ttft_ms": 2500})
+            json!({"model": "Gemini Fixture", "ttft_ms": 2500, "tps": if prefix { Some(50.0) } else { None }})
         );
         add_step(&conn, 3, fixture.now_ms - 2000, 1000, 99000, 300, false);
         let text = fixture.render(&input);
         assert!(text.contains("150 tok/s"), "{text}");
-        let state = check(base_requests + 1, base_output + 300, cursor, 0);
-        assert_eq!(state["total_input"], 1000);
-        assert_eq!(state["bridge_context"][2], base_output + 1300);
-        assert!(state["in_flight_ttft"].is_null());
-        let times = [modified(&state_path), modified(&bridge_path)];
+        check(base_requests + 1, base_output + 1300, 0);
+        let bridge_time = modified(&bridge_path);
         fixture.render(&input);
-        assert_eq!([modified(&state_path), modified(&bridge_path)], times);
-        conn.execute("INSERT INTO steps VALUES (4, 23, 3, NULL)", [])
+        assert_eq!(modified(&bridge_path), bridge_time);
+        conn.execute("INSERT INTO steps VALUES (4, 23, NULL, NULL)", [])
             .unwrap();
         add_step(&conn, 5, fixture.now_ms - 1000, 100000, 0, 400, false);
         fixture.render(&input);
-        let before = check(base_requests + 2, base_output + 700, cursor, 0);
-        assert_eq!(before["total_input"], 101000);
-        assert_eq!(before["prev_turn"], json!([100000, 0]));
+        check(base_requests + 2, base_output + 101700, 0);
         conn.execute("INSERT INTO steps VALUES (6, 132, 2, NULL)", [])
             .unwrap();
         fixture.render(&input);
-        let replayed = check(base_requests + 2, base_output + 700, cursor, 0);
-        for key in [
-            "total_input",
-            "total_cache_read",
-            "prev_turn",
-            "turn",
-            "replay_base",
-        ] {
-            assert_eq!(replayed[key], before[key]);
-        }
+        check(base_requests + 2, base_output + 101700, 0);
         conn.execute(
             "UPDATE steps SET status = 3, metadata = ?1 WHERE idx = 2",
             [encode_step(fixture.now_ms - 3000, 100000, 0, 200, false)],
@@ -492,15 +584,12 @@ fn streaming_rows_replay_only_the_uncommitted_suffix_in_event_order() {
         .unwrap();
         let text = fixture.render(&input);
         assert!(text.contains("200 tok/s"), "{text}");
-        let state = check(base_requests + 3, base_output + 900, 5, base_requests);
-        assert_eq!(state["total_input"], 201000);
-        assert_eq!(state["total_cache_read"], base_requests * 100000 + 99000);
-        assert_eq!(state["bridge_context"][2], base_output + 201900);
-        assert!(state["replay_base"].is_null());
-        assert_eq!(state["prev_turn"], json!([100000, 0]));
+        check(base_requests + 3, base_output + 201900, base_requests);
         if prefix {
-            assert_eq!(state["last_miss"][1], 100000);
-            assert_eq!(state["last_miss"][2], false);
+            assert!(
+                text.contains("missed 100k") && !text.contains("just missed"),
+                "{text}"
+            );
         }
     }
 }
@@ -526,68 +615,11 @@ fn empty_platform_home_skips_writes_and_valid_home_resolves_ccline() {
     assert!(!fixture.ccline.join("bridge").exists());
     let text = fixture.render(&input);
     assert!(text.contains("50 tok/s"));
-    assert!(fixture
-        .ccline
-        .join("state/agy/fixture-session.json")
-        .exists());
     assert!(fixture.ccline.join("bridge/fixture-session.json").exists());
 }
 
 #[test]
-fn unchanged_database_skips_reads_and_writes_but_keeps_miss_age_live() {
-    let fixture = Fixture::new();
-    let conn = fixture.database(false);
-    add_step(&conn, 1, fixture.now_ms - 150000, 0, 100000, 100, false);
-    let finished = fixture.now_ms - 65000;
-    let mut metadata = encode_step(finished, 100000, 0, 100, false);
-    let viewable = finished - 2001;
-    metadata.extend(encode_timestamps(&[(6, viewable)]));
-    add_raw_step(&conn, 2, metadata);
-    drop(conn);
-    fs::write(fixture.conversations.join("fixture-session.db-wal"), []).unwrap();
-    let input = fixture.input("Gemini Fixture");
-    let first = fixture.render(&input);
-    let bridge = fixture.ccline.join("bridge/fixture-session.json");
-    let cache = fixture.ccline.join("state/agy/fixture-session.json");
-    let tps = read_json(&bridge)["turn"]["tps"].as_f64().unwrap();
-    assert!((tps - 100_000.0 / 2001.0).abs() < 1e-12);
-    let times = [modified(&bridge), modified(&cache)];
-    let db = fixture.conversations.join("fixture-session.db");
-    let db_time = modified(&db);
-    let lock = Connection::open(&db).unwrap();
-    lock.execute_batch("BEGIN EXCLUSIVE;").unwrap();
-    let second = fixture.render(&input);
-    lock.execute_batch("ROLLBACK;").unwrap();
-    assert_eq!(modified(&db), db_time);
-    assert!(first.contains("1m ago missed 100k"));
-    assert!(
-        second.contains("50% hit") && second.contains("50 tok/s"),
-        "{second}"
-    );
-    assert_eq!([modified(&bridge), modified(&cache)], times);
-    let mut legacy = read_json(&cache);
-    legacy["requests"] = json!(455);
-    legacy["total_input"] = json!(7645104);
-    legacy["total_cache_read"] = json!(126852686);
-    legacy["last_miss"] = json!([fixture.now_ms / 1000 - 5, 100000, false]);
-    fs::write(&cache, legacy.to_string()).unwrap();
-    let second = fixture.render(&input);
-    assert!(
-        second.contains("s ago missed 100k") && !second.contains("just missed"),
-        "{second}"
-    );
-    assert!(second.contains("94% hit"), "{second}");
-    legacy = read_json(&cache);
-    legacy["fingerprint"] = Value::Null;
-    fs::write(&cache, legacy.to_string()).unwrap();
-    assert!(fixture.render(&input).contains("94% hit"));
-    assert_eq!(read_json(&cache)["requests"], 455);
-    fs::write(&cache, b"{").unwrap();
-    assert!(fixture.render(&input).contains("1m ago missed 100k"));
-}
-
-#[test]
-fn tool_wal_update_preserves_cache_then_append_and_tail_rewind_recalculate() {
+fn tool_wal_update_preserves_bridge_then_append_and_tail_rewind_recalculate() {
     let fixture = Fixture::new();
     let conn = fixture.database(true);
     add_step(&conn, 1, fixture.now_ms - 10000, 1000, 99000, 100, false);
@@ -596,14 +628,12 @@ fn tool_wal_update_preserves_cache_then_append_and_tail_rewind_recalculate() {
     assert!(fixture.render(&input).contains("99% hit"));
     let bridge = fixture.ccline.join("bridge/fixture-session.json");
     let bridge_time = modified(&bridge);
-    let cache = fixture.ccline.join("state/agy/fixture-session.json");
     conn.execute("INSERT INTO steps VALUES (5, 132, 2, NULL)", [])
         .unwrap();
     assert!(fixture.render(&input).contains("99% hit"));
     assert_eq!(modified(&bridge), bridge_time);
-    let cache_time = modified(&cache);
     assert!(fixture.render(&input).contains("99% hit"));
-    assert_eq!(modified(&cache), cache_time);
+    assert_eq!(modified(&bridge), bridge_time);
     add_step(&conn, 6, fixture.now_ms - 5000, 100000, 0, 200, false);
     let text = fixture.render(&input);
     assert!(
@@ -686,6 +716,7 @@ fn closed_wal_malformed_and_oversized_rows_keep_the_boundary() {
     let conn = fixture.database(true);
     add_step(&conn, 1, fixture.now_ms - 1000, 100, 900, 100, false);
     add_raw_step(&conn, 2, vec![0x0a, 5, 1]);
+    add_step(&conn, 19, fixture.now_ms, 10_000_001, 900, 100, false);
     let mut oversized = encode_step(fixture.now_ms, 100, 900, 900, false);
     oversized.extend(std::iter::repeat_n([0x50, 0], 524288).flatten());
     add_raw_step(&conn, 20, oversized);
@@ -755,24 +786,6 @@ fn closed_wal_malformed_and_oversized_rows_keep_the_boundary() {
     assert!(text.contains("50 tok/s") && text.contains("1.2s"), "{text}");
     assert_eq!(wal.metadata().unwrap().len(), 0);
     assert_eq!(shm.metadata().unwrap().file_type(), shm_type);
-    #[cfg(unix)]
-    if check_permissions {
-        let state = fixture.ccline.join("state/agy/fixturesession.json");
-        for contents in [b"".as_slice(), b"unreadable"] {
-            assert!(fixture.render(&input).contains("50 tok/s"));
-            assert_eq!(read_json(&state)["requests"], 1);
-            fs::write(&wal, contents).unwrap();
-            fs::set_permissions(&wal, fs::Permissions::from_mode(0o000)).unwrap();
-            let outputs = [fixture.render(&input), fixture.render(&input)];
-            fs::set_permissions(&wal, fs::Permissions::from_mode(0o600)).unwrap();
-            for text in outputs {
-                assert!(!text.contains("tok/s") && !text.contains("% hit"), "{text}");
-            }
-            assert!(!bridge.exists());
-            assert!(!state.exists());
-            assert_eq!(fs::read(&wal).unwrap(), contents);
-        }
-    }
     remove_fixture_path(&wal);
     fs::create_dir(&wal).unwrap();
     let text = fixture.render(&input);
@@ -782,66 +795,25 @@ fn closed_wal_malformed_and_oversized_rows_keep_the_boundary() {
     remove_fixture_path(&shm);
     let conn = Connection::open(&db).unwrap();
     fixture.render(&input);
-    let state = fixture.ccline.join("state/agy/fixturesession.json");
-    assert_eq!(read_json(&state)["last_idx"], 20);
-    assert_eq!(read_json(&state)["requests"], 1);
+    assert_eq!(read_json(&bridge)["turn"]["output_tokens"], 100);
     conn.execute("INSERT INTO steps VALUES (23, 132, 2, NULL)", [])
         .unwrap();
     fixture.render(&input);
-    assert_eq!(read_json(&state)["total_output"], 100);
+    assert_eq!(read_json(&bridge)["turn"]["output_tokens"], 100);
     conn.execute(
         "UPDATE steps SET metadata = ?1 WHERE idx = 20",
         [encode_step(fixture.now_ms, 100, 900, 900, false)],
     )
     .unwrap();
-    assert!(fixture.render(&input).contains("450 tok/s"));
-    let state = read_json(&state);
-    assert_eq!(state["requests"], 2);
-    assert_eq!(state["total_output"], 1000);
-    assert!(state["replay_base"].is_null() && state["replay_idx"].is_null());
-}
-
-#[test]
-#[cfg(unix)]
-fn cached_metrics_require_a_readable_wal_even_when_the_fingerprint_matches() {
-    if !can_test_permissions() {
-        return;
-    }
-    for (wal_mode, empty) in [(true, false), (true, true), (false, false)] {
-        let fixture = Fixture::new();
-        let conn = fixture.database(wal_mode);
-        add_step(&conn, 1, fixture.now_ms - 1000, 100, 900, 100, false);
-        let wal = fixture.conversations.join("fixture-session.db-wal");
-        if !wal_mode {
-            fs::write(&wal, b"ignored in rollback mode").unwrap();
-        }
-        if empty {
-            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-                .unwrap();
-        }
-        let input = fixture.input("Gemini Fixture");
-        assert!(fixture.render(&input).contains("50 tok/s"));
-        let contents = fs::read(&wal).unwrap();
-        let before = wal.metadata().unwrap();
-        assert_eq!(before.len() == 0, empty);
-        fs::set_permissions(&wal, fs::Permissions::from_mode(0o000)).unwrap();
-        assert!(fs::File::open(&wal).is_err());
-        let after = wal.metadata().unwrap();
-        assert_eq!(before.len(), after.len());
-        assert_eq!(before.modified().unwrap(), after.modified().unwrap());
-        let outputs = [fixture.render(&input), fixture.render(&input)];
-        fs::set_permissions(&wal, fs::Permissions::from_mode(0o600)).unwrap();
-        for text in outputs {
-            assert!(!text.contains("tok/s") && !text.contains("% hit"), "{text}");
-        }
-        assert!(!fixture.ccline.join("bridge/fixture-session.json").exists());
-        assert!(!fixture
-            .ccline
-            .join("state/agy/fixture-session.json")
-            .exists());
-        assert_eq!(fs::read(&wal).unwrap(), contents);
-        assert!(fixture.render(&input).contains("50 tok/s"));
-    }
+    let text = fixture.render(&input);
+    assert!(
+        text.contains("450 tok/s") && text.contains("90% hit"),
+        "{text}"
+    );
+    assert_eq!(
+        read_json(&bridge)["context"]["categories"][3]["tokens"],
+        1200
+    );
 }
 
 #[test]
@@ -866,16 +838,12 @@ fn failed_database_read_drops_saved_telemetry_and_never_uses_nonempty_wal_immuta
     let text = fixture.render(&input);
     assert!(!text.contains("tok/s") && !text.contains("% hit"), "{text}");
     assert!(!fixture.ccline.join("bridge/fixture-session.json").exists());
-    assert!(!fixture
-        .ccline
-        .join("state/agy/fixture-session.json")
-        .exists());
     let text = fixture.render(&input);
     assert!(!text.contains("tok/s") && !text.contains("% hit"), "{text}");
 }
 
 #[test]
-fn busy_database_keeps_files_without_fabricating_prompt_cache() {
+fn busy_database_keeps_bridge_without_fabricating_prompt_cache() {
     let fixture = Fixture::new();
     let conn = fixture.database(false);
     add_step(&conn, 1, fixture.now_ms - 30000, 0, 100000, 100, false);
@@ -884,9 +852,8 @@ fn busy_database_keeps_files_without_fabricating_prompt_cache() {
     let input = fixture.input("Gemini Fixture");
     assert!(fixture.render(&input).contains("50% hit"));
     let bridge = fixture.ccline.join("bridge/fixture-session.json");
-    let cache = fixture.ccline.join("state/agy/fixture-session.json");
-    let before = [fs::read(&bridge).unwrap(), fs::read(&cache).unwrap()];
-    let times = [modified(&bridge), modified(&cache)];
+    let before = fs::read(&bridge).unwrap();
+    let bridge_time = modified(&bridge);
     // An empty WAL file selects the normal read path so SQLite checks the exclusive lock.
     fs::write(fixture.conversations.join("fixture-session.db-wal"), []).unwrap();
     // Before the exclusive lock starts, close the timestamp file handle.
@@ -901,9 +868,10 @@ fn busy_database_keeps_files_without_fabricating_prompt_cache() {
     lock_conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
     let text = fixture.render(&input);
     assert!(!text.contains("% hit"), "{text}");
-    let after = [fs::read(&bridge).unwrap(), fs::read(&cache).unwrap()];
+    assert!(text.contains("50 tok/s") && text.contains("1.2s"), "{text}");
+    let after = fs::read(&bridge).unwrap();
     assert_eq!(after, before);
-    assert_eq!([modified(&bridge), modified(&cache)], times);
+    assert_eq!(modified(&bridge), bridge_time);
     lock_conn.execute_batch("ROLLBACK;").unwrap();
     assert!(fixture.render(&input).contains("50% hit"));
 }
@@ -928,18 +896,23 @@ fn model_changes_and_missing_bridge_refresh() {
     assert!(fixture
         .render(&fixture.input("Claude Fixture"))
         .contains("50 tok/s"));
-    let state = fixture.ccline.join("state/agy/fixture-session.json");
     let stale_time = fixture.now_ms - 3_600_001;
-    let mut stale_state = read_json(&state);
-    stale_state["bridge_updated_at"] = json!(stale_time);
-    fs::write(&state, stale_state.to_string()).unwrap();
     let mut stale_bridge = read_json(&bridge);
     stale_bridge["updated_at"] = json!(stale_time);
     fs::write(&bridge, stale_bridge.to_string()).unwrap();
     fixture.render(&fixture.input("Claude Fixture"));
     let refreshed = read_json(&bridge)["updated_at"].as_i64().unwrap();
     assert!(refreshed >= fixture.now_ms);
-    assert_eq!(read_json(&state)["bridge_updated_at"], refreshed);
+    let bridge_time = modified(&bridge);
+    fixture.render(&fixture.input("Claude Fixture"));
+    assert_eq!(modified(&bridge), bridge_time);
+    for key in ["v", "session", "context", "turn"] {
+        let mut invalid = read_json(&bridge);
+        invalid[key] = Value::Null;
+        fs::write(&bridge, invalid.to_string()).unwrap();
+        fixture.render(&fixture.input("Claude Fixture"));
+        assert!(!read_json(&bridge)[key].is_null());
+    }
 }
 
 #[test]
@@ -986,38 +959,34 @@ fn session_path_boundary_and_cleaned_name_collisions() {
         read_json(fixture.ccline.join("bridge/fixture-session.json"))["session"],
         "fixture-!session"
     );
-    let state_path = fixture.ccline.join("state/agy/fixture-session.json");
-    let mut wrong_session = read_json(&state_path);
+    let bridge_path = fixture.ccline.join("bridge/fixture-session.json");
+    let mut wrong_session = read_json(&bridge_path);
     assert_eq!(wrong_session["session"], "fixture-!session");
     wrong_session["session"] = json!("fixture-session");
-    wrong_session["requests"] = json!(999);
-    fs::write(&state_path, wrong_session.to_string()).unwrap();
+    fs::write(&bridge_path, wrong_session.to_string()).unwrap();
     fixture.render(&input);
-    let state = read_json(&state_path);
-    assert_eq!(state["session"], "fixture-!session");
-    assert_eq!(state["requests"], 1);
+    assert_eq!(read_json(&bridge_path)["session"], "fixture-!session");
+    assert_eq!(read_json(&bridge_path)["turn"]["output_tokens"], 100);
 }
 
 #[test]
-fn atomic_write_failures_remove_bridge_and_session_cache_temporary_files() {
-    for directory in ["bridge", "state/agy"] {
-        let fixture = Fixture::new();
-        let conn = fixture.database(false);
-        add_step(&conn, 1, fixture.now_ms - 1000, 100, 900, 100, false);
-        let target = fixture.ccline.join(directory);
-        fs::create_dir_all(&target).unwrap();
-        fs::create_dir(target.join("fixture-session.json")).unwrap();
-        let mut child = fixture.command().spawn().unwrap();
-        let temp = target.join(format!("fixture-session.{}.tmp", child.id()));
-        serde_json::to_writer(
-            child.stdin.take().unwrap(),
-            &fixture.input("Gemini Fixture"),
-        )
-        .unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success() && output.stderr.is_empty());
-        assert!(temp.symlink_metadata().is_err());
-    }
+fn atomic_write_failures_remove_bridge_temporary_files() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(false);
+    add_step(&conn, 1, fixture.now_ms - 1000, 100, 900, 100, false);
+    let target = fixture.ccline.join("bridge");
+    fs::create_dir_all(&target).unwrap();
+    fs::create_dir(target.join("fixture-session.json")).unwrap();
+    let mut child = fixture.command().spawn().unwrap();
+    let temp = target.join(format!("fixture-session.{}.tmp", child.id()));
+    serde_json::to_writer(
+        child.stdin.take().unwrap(),
+        &fixture.input("Gemini Fixture"),
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success() && output.stderr.is_empty());
+    assert!(temp.symlink_metadata().is_err());
 }
 
 #[test]
@@ -1026,20 +995,18 @@ fn context_only_bridges_and_database_lifecycles() {
     let mut input = fixture.input("Claude Fixture");
     input["context_window"] = json!({"context_window_size": 524288, "current_usage": {"input_tokens": 10, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 90}, "total_output_tokens": 5});
     let bridge = fixture.ccline.join("bridge/fixture-session.json");
-    let state = fixture.ccline.join("state/agy/fixture-session.json");
     fixture.render(&input);
     let context_bridge = read_json(&bridge);
     assert!(context_bridge.get("turn").is_none());
     let context = &context_bridge["context"];
     assert_eq!(context["used"], 120);
     assert_eq!(context["categories"][3]["tokens"], 35);
-    assert!(!state.exists());
     drop(fixture.database(false));
     fixture.render(&input);
-    assert_eq!(read_json(&state)["requests"], 0);
-    let times = [modified(&bridge), modified(&state)];
+    assert!(read_json(&bridge)["turn"].is_null());
+    let bridge_time = modified(&bridge);
     fixture.render(&input);
-    assert_eq!([modified(&bridge), modified(&state)], times);
+    assert_eq!(modified(&bridge), bridge_time);
     input["context_window"] = json!({"context_window_size": 524288, "used_percentage": 0});
     let text = fixture.render(&input);
     assert!(text.contains("0/524k") && !text.contains(" used"), "{text}");
@@ -1052,7 +1019,7 @@ fn context_only_bridges_and_database_lifecycles() {
     assert_eq!(context["categories"][1]["tokens"], 0);
     remove_fixture_path(&fixture.conversations.join("fixture-session.db"));
     fixture.render(&input);
-    assert!(!state.exists() && bridge.exists());
+    assert!(bridge.exists());
     input["context_window"] = Value::Null;
     fixture.render(&input);
     assert!(!bridge.exists());
@@ -1095,10 +1062,6 @@ fn context_only_bridges_and_database_lifecycles() {
             fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
         }
         assert!(!text.contains("tok/s") && !text.contains("% hit"), "{text}");
-        assert!(!fixture
-            .ccline
-            .join("state/agy/fixture-session.json")
-            .exists());
         assert!(!fixture.ccline.join("bridge/fixture-session.json").exists());
     }
 }
