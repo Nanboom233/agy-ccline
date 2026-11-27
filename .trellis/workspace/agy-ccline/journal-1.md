@@ -38,3 +38,37 @@ Implement cross-platform SQLite metrics, live streaming TTFT, and context breakd
 ### Status
 
 [OK] **Completed**
+
+
+## Session 2: Generic statusline wrapper with Claude Code payload parity
+<!-- trellis-session: v=2 fp=24cb22acc795c5e6 -->
+
+**Date**: 2026-11-28
+**Task**: Generic statusline wrapper with Claude Code payload parity
+**Branch**: `main`
+
+### Summary
+
+Deliver modular SQLite metrics and a generic Claude Code statusline wrapper with synchronous Git/worktree metadata and asynchronous PR caching.
+
+### Main Changes
+
+- Split SQLite reading (src/db.rs) and metric rules (src/metrics.rs), remove wrapper state caches, and document live-binary replacement rules in runtime-artifacts.md.
+- Add generic -- <target> [args...] forwarding, Claude Code payload synthesis, synchronous .git/worktree parsing, and temp-backed async GitHub/GitLab PR caching in src/git.rs.
+- Enable SQLite UNION ALL streaming with 1 GiB mmap, move the test stub to tests/support/stub.rs, and complete boundary-fix, anti-bloat, and comment-cleanup passes (4,243 total lines).
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `3af647d` | refactor(statusline): split modules and drop wrapper cache |
+| `cbbcc23` | feat(statusline): support generic commands and Claude payload parity |
+
+### Testing
+
+- [OK] Pass cargo fmt, cargo doc -D warnings, macOS and Windows GNU clippy, and 49/49 integration tests without and with real ccline.
+- [OK] Verify isolated wrapper compatibility across 5 real Claude Code statuslines and install the macOS release binary (9.8 ms warm median).
+
+### Status
+
+[OK] **Completed**
