@@ -1,0 +1,16 @@
+{"file":".trellis/spec/engineering/architecture.md","reason":"Group src modules by responsibility with one contract owner."}
+{"file":".trellis/spec/engineering/data-contracts.md","reason":"Validate SQLite, protobuf, JSON, and URI data at their boundaries."}
+{"file":".trellis/spec/engineering/errors-and-logging.md","reason":"Keep busy database reads separate from failed reads."}
+{"file":".trellis/spec/engineering/testing.md","reason":"Use real CLI boundaries, isolated temporary paths, and remove tests for the old cache."}
+{"file":".trellis/spec/build/dependencies.md","reason":"Keep target SQLite features and lockfile consistent."}
+{"file":".trellis/spec/build/runtime-artifacts.md","reason":"Keep runtime file ownership fixed and writes atomic."}
+{"file":".trellis/spec/guides/agent-coordination.md","reason":"Keep implementation and review ownership separate."}
+{"file":".trellis/spec/guides/planning.md","reason":"Keep the execution plan tied to paths and acceptance."}
+{"file":".trellis/spec/guides/tool-use.md","reason":"Use file tools and platform-appropriate cleanup."}
+{"file":".trellis/spec/guides/writing.md","reason":"Use strict Simplified Technical English in task documents and comments."}
+{"file":".trellis/tasks/11-23-statusline-refresh-speed-prediction/research/refresh-latency-and-cadence.md","reason":"Use measured latency, file-check cost, and the Windows pipe hang facts."}
+{"file":".trellis/tasks/11-23-statusline-refresh-speed-prediction/research/live-streaming-signals.md","reason":"Use the planner row lifecycle, text field numbers, and live estimate data."}
+{"file":".trellis/tasks/11-23-statusline-refresh-speed-prediction/research/ccline-timing-contract.md","reason":"Use the ccline bridge types, display rules, and 100 ms speed rule."}
+{"file":".trellis/tasks/archive/2026-11/11-22-network-metrics-refactor/research/local-context-and-agy-transport.md","reason":"Use the ccline bridge and input contracts."}
+{"file":".trellis/tasks/archive/2026-11/11-22-network-metrics-refactor/research/cross-platform-contracts.md","reason":"Use upstream Windows and Linux path, URI, and release contracts."}
+{"file":".trellis/tasks/archive/2026-11/11-22-network-metrics-refactor/research/windows-and-wsl-env.md","reason":"Use verified Windows MSVC, WSL, and macOS build environments."}

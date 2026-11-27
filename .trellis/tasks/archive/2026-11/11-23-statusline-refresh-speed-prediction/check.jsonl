@@ -1,0 +1,16 @@
+{"file":".trellis/spec/engineering/architecture.md","reason":"Check module responsibilities, one-way imports, and contract ownership."}
+{"file":".trellis/spec/engineering/data-contracts.md","reason":"Check SQLite, protobuf, URI, session path, and bridge state handling."}
+{"file":".trellis/spec/engineering/errors-and-logging.md","reason":"Check busy and failed database handling."}
+{"file":".trellis/spec/engineering/testing.md","reason":"Check boundary tests, isolated resources, and removal of old cache tests."}
+{"file":".trellis/spec/build/dependencies.md","reason":"Check Cargo target dependencies and lockfile consistency."}
+{"file":".trellis/spec/build/runtime-artifacts.md","reason":"Check runtime file ownership and atomic writes."}
+{"file":".trellis/spec/guides/agent-coordination.md","reason":"Check ownership and review scope."}
+{"file":".trellis/spec/guides/planning.md","reason":"Check executable task conditions."}
+{"file":".trellis/spec/guides/tool-use.md","reason":"Check safe file operations and cleanup."}
+{"file":".trellis/spec/guides/writing.md","reason":"Check task documents and comments for STE."}
+{"file":".trellis/tasks/11-23-statusline-refresh-speed-prediction/research/refresh-latency-and-cadence.md","reason":"Check file-check cost and the Windows pipe hang fix."}
+{"file":".trellis/tasks/11-23-statusline-refresh-speed-prediction/research/live-streaming-signals.md","reason":"Check TTFT at status 8, text field numbers, and the live estimate rule."}
+{"file":".trellis/tasks/11-23-statusline-refresh-speed-prediction/research/ccline-timing-contract.md","reason":"Check ccline bridge types and the 100 ms speed rule."}
+{"file":".trellis/tasks/archive/2026-11/11-22-network-metrics-refactor/research/local-context-and-agy-transport.md","reason":"Check ccline input and bridge compatibility."}
+{"file":".trellis/tasks/archive/2026-11/11-22-network-metrics-refactor/research/cross-platform-contracts.md","reason":"Check Windows and Linux path, URI, and ccline contracts."}
+{"file":".trellis/tasks/archive/2026-11/11-22-network-metrics-refactor/research/windows-and-wsl-env.md","reason":"Check Windows MSVC, WSL, and macOS target builds."}
