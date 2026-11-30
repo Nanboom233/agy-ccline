@@ -1,8 +1,4 @@
-//! Exercises the `agy-ccline` wrapper end to end against a stub binary.
-//!
-//! Covers CLI validation, payload enrichment, `.git` and worktree fixtures, and the
-//! asynchronous PR cache with mock `gh`/`glab` binaries. Also covers bridge lifecycle
-//! behavior. Optional real-`ccline` rendering checks gate on `CCLINE_TEST_BIN`.
+//! Integration tests for `agy-ccline` against a stub target and optional `CCLINE_TEST_BIN`.
 #[allow(dead_code)]
 #[path = "support/stub.rs"]
 mod stub;
@@ -47,6 +43,7 @@ impl Fixture {
         assert!(home.ancestors().all(|path| !path.join(".git").exists()));
         let ccline = home.join(".claude").join("ccline");
         let conversations = home.join(".gemini/antigravity-cli/conversations");
+        fs::create_dir_all(&ccline).unwrap();
         fs::create_dir_all(&conversations).unwrap();
         Self {
             home,
@@ -108,6 +105,7 @@ impl Fixture {
         #[cfg(not(windows))]
         command.env("HOME", &self.home);
         command
+            .env_remove("CCLINE_HOME")
             .env("TMPDIR", &self.home)
             .env("TMP", &self.home)
             .env("TEMP", &self.home)
@@ -189,7 +187,6 @@ fn run_command(mut command: Command, input: &Value) -> std::process::Output {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        // Direct removal avoids filling the user trash across repeated test runs.
         let _ = fs::remove_dir_all(&self.home);
     }
 }
@@ -207,8 +204,7 @@ fn modified(path: &Path) -> SystemTime {
     path.metadata().unwrap().modified().unwrap()
 }
 
-fn proto_varint(out: &mut Vec<u8>, field: u64, mut value: u64) {
-    out.push((field << 3) as u8);
+fn write_varint(out: &mut Vec<u8>, mut value: u64) {
     loop {
         let byte = (value & 0x7f) as u8;
         value >>= 7;
@@ -219,10 +215,65 @@ fn proto_varint(out: &mut Vec<u8>, field: u64, mut value: u64) {
     }
 }
 
+fn proto_varint(out: &mut Vec<u8>, field: u64, value: u64) {
+    write_varint(out, field << 3);
+    write_varint(out, value);
+}
+
 fn proto_bytes(out: &mut Vec<u8>, field: u8, value: &[u8]) {
-    assert!(value.len() < 128);
-    out.extend([(field << 3) | 2, value.len() as u8]);
-    out.extend(value);
+    write_varint(out, (u64::from(field) << 3) | 2);
+    write_varint(out, value.len() as u64);
+    out.extend_from_slice(value);
+}
+
+fn encode_gen_metadata(
+    estimated_tokens_used: Option<u64>,
+    max_context_tokens: Option<u64>,
+    entries: &[(Option<u64>, u64)],
+    padding_len: usize,
+) -> Vec<u8> {
+    let mut breakdown = Vec::new();
+    for &(category, tokens) in entries {
+        let mut entry = Vec::new();
+        if let Some(id) = category {
+            proto_varint(&mut entry, 2, id);
+        }
+        proto_varint(&mut entry, 4, tokens);
+        proto_bytes(&mut breakdown, 1, &entry);
+    }
+    let mut context_window = Vec::new();
+    if let Some(used) = estimated_tokens_used {
+        proto_varint(&mut context_window, 1, used);
+    }
+    if !breakdown.is_empty() {
+        proto_bytes(&mut context_window, 3, &breakdown);
+    }
+    if let Some(limit) = max_context_tokens {
+        proto_varint(&mut context_window, 4, limit);
+    }
+    let mut chat_start = Vec::new();
+    proto_bytes(&mut chat_start, 10, &context_window);
+    let mut chat_model = Vec::new();
+    proto_varint(&mut chat_model, 1, 42);
+    if padding_len > 0 {
+        proto_bytes(&mut chat_model, 2, &vec![b'p'; padding_len]);
+    }
+    proto_bytes(&mut chat_model, 9, &chat_start);
+    let mut top = Vec::new();
+    proto_bytes(&mut top, 1, &chat_model);
+    top
+}
+
+fn add_gen_metadata(conn: &Connection, index: i64, blob: &[u8]) {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO gen_metadata VALUES (?1, ?2, ?3)",
+        params![index, blob, blob.len() as i64],
+    )
+    .unwrap();
 }
 
 fn encode_timestamps(timestamps: &[(u8, i64)]) -> Vec<u8> {
@@ -237,7 +288,6 @@ fn encode_timestamps(timestamps: &[(u8, i64)]) -> Vec<u8> {
 }
 
 fn encode_step(finished: i64, input: u64, cached: u64, output: u64, fallback: bool) -> Vec<u8> {
-    // Sets TTFT to 1,250 ms and decode time to 2,000 ms.
     let mut result =
         encode_timestamps(&[(1, finished - 3250), (6, finished - 2000), (7, finished)]);
     let mut usage = Vec::new();
@@ -376,28 +426,37 @@ fn cli_validation_prints_stdout_usage_and_exits_zero() {
     for (args, expected) in [
         (
             &[][..],
-            "agy-ccline: missing target command; use agy-ccline -- <target> [args...]\n",
+            "agy-ccline: missing target command; use agy-ccline [--] <target> [args...]\n",
         ),
         (
             &["--"][..],
-            "agy-ccline: missing target command; use agy-ccline -- <target> [args...]\n",
+            "agy-ccline: missing target command; use agy-ccline [--] <target> [args...]\n",
+        ),
+        (
+            &[""][..],
+            "agy-ccline: missing target command; use agy-ccline [--] <target> [args...]\n",
         ),
         (
             &["--", ""][..],
-            "agy-ccline: missing target command; use agy-ccline -- <target> [args...]\n",
+            "agy-ccline: missing target command; use agy-ccline [--] <target> [args...]\n",
         ),
+        (&["-h"][..], "usage: agy-ccline [--] <target> [args...]\n"),
         (
-            &["some-target"][..],
-            "agy-ccline: expected '--' before target; use agy-ccline -- <target> [args...]\n",
+            &["--help"][..],
+            "usage: agy-ccline [--] <target> [args...]\n",
         ),
         (
             &["--json"][..],
-            "agy-ccline: expected '--' before target; use agy-ccline -- <target> [args...]\n",
+            "agy-ccline: unknown option '--json'; use agy-ccline [--] <target> [args...]\n",
+        ),
+        (
+            &["--bad\n\r\t\u{1b}flag"][..],
+            "agy-ccline: unknown option '--bad    flag'; use agy-ccline [--] <target> [args...]\n",
         ),
     ] {
         let mut command = fixture.base_command();
         command.args(args);
-        let output = run_command(command, &fixture.input("Gemini Fixture"));
+        let output = command.stdin(Stdio::null()).output().unwrap();
         assert!(output.status.success(), "{output:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
@@ -411,19 +470,54 @@ fn cli_validation_prints_stdout_usage_and_exits_zero() {
 
 #[test]
 fn child_receives_forwarded_args_columns_and_stripped_worker_env() {
+    for separator in [false, true] {
+        let fixture = Fixture::new();
+        let mut command = fixture.base_command();
+        if separator {
+            command.arg("--");
+        }
+        command
+            .arg(stub_binary())
+            .arg("--args")
+            .arg(fixture.args_path())
+            .arg("--env-columns")
+            .arg(fixture.columns_path())
+            .arg("--env-worker")
+            .arg(fixture.home.join("worker-env.txt"))
+            .args(["--help", "--", "--flag", "positional-one", "two words"])
+            .env("AGY_CCLINE_PR_WORKER", "foreign-value");
+        let output = run_command(command, &fixture.input("Gemini Fixture"));
+        assert!(output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+        assert_eq!(fs::read_to_string(fixture.columns_path()).unwrap(), "240");
+        let args = fs::read_to_string(fixture.args_path()).unwrap();
+        assert_eq!(args, "--help\n--\n--flag\npositional-one\ntwo words\n");
+        assert_eq!(
+            fs::read_to_string(fixture.home.join("worker-env.txt")).unwrap(),
+            "absent"
+        );
+    }
+}
+
+#[test]
+fn separator_allows_dash_prefixed_target() {
     let fixture = Fixture::new();
-    let mut command = fixture.command(&["positional-one", "two words"]);
-    // `"1"` diverts the wrapper into worker mode, so test stripping with a foreign value.
-    command.env("AGY_CCLINE_PR_WORKER", "foreign-value");
+    let name = format!("-stub{}", std::env::consts::EXE_SUFFIX);
+    fs::copy(stub_binary(), fixture.home.join(&name)).unwrap();
+    let mut command = fixture.base_command();
+    command
+        .arg("--")
+        .arg(name)
+        .arg("--args")
+        .arg(fixture.args_path())
+        .arg("--help")
+        .env("PATH", &fixture.home);
     let output = run_command(command, &fixture.input("Gemini Fixture"));
-    assert!(output.status.success());
-    assert_eq!(fs::read_to_string(fixture.columns_path()).unwrap(), "240");
-    let args = fs::read_to_string(fixture.args_path()).unwrap();
-    assert_eq!(args, "positional-one\ntwo words\n");
-    assert_eq!(
-        fs::read_to_string(fixture.home.join("worker-env.txt")).unwrap(),
-        "absent"
-    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+    assert_eq!(fs::read_to_string(fixture.args_path()).unwrap(), "--help\n");
 }
 
 #[test]
@@ -435,7 +529,7 @@ fn worker_env_dispatch_never_reaches_child() {
         .arg(&fixture.home)
         .arg("main")
         .env("AGY_CCLINE_PR_WORKER", "1");
-    let output = run_command(command, &fixture.input("Gemini Fixture"));
+    let output = command.stdin(Stdio::null()).output().unwrap();
     assert!(output.status.success());
     assert!(output.stdout.is_empty());
 }
@@ -529,7 +623,6 @@ fn child_exit_returns_output_before_inherited_stdout_closes() {
         String::from_utf8_lossy(&output.stdout),
         "first line\nsecond line\n"
     );
-    // The helper holds the pipe open for 2 s. Finishing well under that proves the drain deadline works.
     assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
 }
 
@@ -621,7 +714,6 @@ fn existing_rate_limits_and_cost_survive_untouched() {
 fn invalid_quota_windows_are_rejected_and_third_party_fallback_applies() {
     let fixture = Fixture::new();
     let mut input = fixture.input("Claude Fixture");
-    // Invalidate preferred 3p-* windows so Claude falls back to valid gemini-* windows.
     input["quota"]["3p-5h"]["remaining_fraction"] = json!(1.1);
     input["quota"]["3p-weekly"]["reset_in_seconds"] = json!(0);
     let captured = fixture.render_json(&input);
@@ -769,7 +861,6 @@ fn symlinked_checkout_path_resolves_worktree_metadata() {
     input["pr"] = json!({});
     let captured = fixture.render_json(&input);
     assert_worktree(&captured, "linked-wt", &link, "feature", &main_repo, "main");
-    // Relative `gitdir: ../../...` inside a symlinked checkout verifies filesystem canonicalization.
     let rel_checkout = data.join("trees/relwt");
     let rel_admin = main_repo.join(".git/worktrees/rel-wt");
     fs::create_dir_all(&rel_admin).unwrap();
@@ -945,7 +1036,6 @@ fn checkpoint_counts_one_rebuild_and_api_duration_survives_token_filter() {
     conn.execute("INSERT INTO steps VALUES (2, 23, 0, NULL)", [])
         .unwrap();
     add_step(&conn, 3, fixture.now_ms - 1000, 100, 900, 100, false);
-    // Oversized token counts skip token accounting but still contribute API duration.
     add_step(&conn, 4, fixture.now_ms - 500, 10_000_001, 900, 100, false);
     drop(conn);
     let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
@@ -1007,12 +1097,20 @@ fn completed_rows_write_exact_speed_and_output_tokens() {
     let conn = fixture.database(true);
     add_step(&conn, 1, fixture.now_ms - 1000, 100, 900, 200, false);
     drop(conn);
-    fixture.render_json(&fixture.input("Gemini Fixture"));
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert_eq!(captured["output_style"]["name"], "300 used");
     let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
     assert_eq!(bridge["turn"]["tps"], 100.0);
     assert_eq!(bridge["turn"]["output_tokens"], 200);
     assert_eq!(bridge["turn"]["ttft_ms"], 1250);
-    assert_eq!(bridge["context"]["categories"][3]["tokens"], 300);
+    assert_eq!(bridge["context"]["auto"], true);
+    assert_eq!(
+        bridge["context"]["categories"],
+        json!([
+            {"name": "Messages", "kind": "used", "tokens": 131072},
+            {"name": "Free space", "kind": "free", "tokens": 393216}
+        ])
+    );
 }
 
 #[test]
@@ -1054,7 +1152,6 @@ fn busy_database_keeps_bridge_and_drops_cache_synthesis() {
     let bridge = fixture.ccline.join("bridge/fixture-session.json");
     let before = fs::read(&bridge).unwrap();
     let bridge_time = modified(&bridge);
-    // An empty WAL selects the normal read path so SQLite honors the exclusive lock.
     fs::write(fixture.conversations.join("fixture-session.db-wal"), []).unwrap();
     fs::File::options()
         .write(true)
@@ -1071,7 +1168,6 @@ fn busy_database_keeps_bridge_and_drops_cache_synthesis() {
     lock_conn.execute_batch("ROLLBACK;").unwrap();
     let captured = fixture.render_json(&input);
     assert_eq!(captured["prompt_cache"]["requests"], 1);
-    // Dropping `steps` forces a non-busy schema error that removes the bridge.
     Connection::open(fixture.conversations.join("fixture-session.db"))
         .unwrap()
         .execute_batch("DROP TABLE steps;")
@@ -1172,22 +1268,35 @@ fn context_only_bridges_and_database_lifecycles() {
     let mut input = fixture.input("Claude Fixture");
     input["context_window"] = json!({"context_window_size": 524288, "current_usage": {"input_tokens": 10, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 90}, "total_output_tokens": 5});
     let bridge = fixture.ccline.join("bridge/fixture-session.json");
-    fixture.render_json(&input);
+    let captured = fixture.render_json(&input);
+    assert_eq!(captured["output_style"]["name"], "35 used");
     let context_bridge = read_json(&bridge);
     assert!(context_bridge.get("turn").is_none());
     let context = &context_bridge["context"];
+    assert_eq!(context["auto"], true);
+    assert_eq!(context["window"], 524288);
     assert_eq!(context["used"], 120);
-    assert_eq!(context["categories"][3]["tokens"], 35);
+    assert_eq!(
+        context["categories"],
+        json!([
+            {"name": "Messages", "kind": "used", "tokens": 120},
+            {"name": "Free space", "kind": "free", "tokens": 524168}
+        ])
+    );
     drop(fixture.database(false));
     fixture.render_json(&input);
     assert!(read_json(&bridge)["turn"].is_null());
     input["context_window"] = json!({"context_window_size": 524288, "used_percentage": 0});
-    fixture.render_json(&input);
+    let captured = fixture.render_json(&input);
+    assert!(captured["output_style"].is_null());
     let context = read_json(&bridge)["context"].clone();
-    assert_eq!(context["categories"].as_array().unwrap().len(), 3);
+    assert_eq!(context["auto"], true);
     assert_eq!(
-        context["categories"][0],
-        json!({"name": "Window", "kind": "used", "tokens": 524288})
+        context["categories"],
+        json!([
+            {"name": "Messages", "kind": "used", "tokens": 0},
+            {"name": "Free space", "kind": "free", "tokens": 524288}
+        ])
     );
     input["context_window"] = Value::Null;
     fixture.render_json(&input);
@@ -1346,7 +1455,6 @@ fn github_open_pr_flow_caches_and_injects() {
     let log = fs::read_to_string(record_dir.join("gh.log")).unwrap();
     assert!(log.contains("auth\ntoken\n--no-refresh"), "{log}");
     assert!(log.contains("pr\nview\n--json"), "{log}");
-    // Reject a corrupt `state: "open"` record with `pr: null` and refresh it.
     let cache_file = cache_dir_entries(&fixture.home)
         .into_iter()
         .find(|path| path.extension().is_some_and(|ext| ext == "json"))
@@ -1459,7 +1567,6 @@ fn auth_failure_caches_unavailable_for_one_hour() {
     let log = fs::read_to_string(record_dir.join("gh.log")).unwrap();
     assert!(log.contains("auth"), "{log}");
     assert!(!log.contains("pr\nview"), "{log}");
-    // A commit must not retrigger the worker during the `unavailable` backoff window.
     let invocations_before = log.matches("---").count();
     fs::write(repo.join(".git/refs/heads/main"), "222bbb\n").unwrap();
     run_pr_tick(
@@ -1505,7 +1612,6 @@ fn gitlab_mr_flow_writes_kind_mr() {
     assert_eq!(record["pr"]["kind"], "mr");
     let log = fs::read_to_string(record_dir.join("glab.log")).unwrap();
     assert!(log.contains("mr\nlist\n--source-branch\nmain"), "{log}");
-    // Missing or non-string `state` must cache `error` (60 s retry), never `open`.
     for (repo_name, payload) in [
         (
             "nostate",
@@ -1575,7 +1681,6 @@ fn lookup_error_caches_sixty_second_retry() {
         refresh_at >= now + 55 && refresh_at <= now + 65,
         "{refresh_at}"
     );
-    // Malformed exit-zero JSON also maps to `error` rather than permanent `none`.
     let (_repo2, input2) = setup_pr_repo(
         &fixture,
         "badjson",
@@ -1663,8 +1768,6 @@ fn lock_file_prevents_worker_stampede_under_slow_cli() {
         github_open_payload("https://github.com/owner/project/pull/9", false, "APPROVED"),
     )
     .unwrap();
-    // Two back-to-back runs while the mock CLI sleeps 300 ms: the first worker holds
-    // the lock through its slow lookup so the second foreground probe does not spawn.
     for _ in 0..2 {
         run_pr_tick(
             &fixture,
@@ -1725,7 +1828,6 @@ fn fetch_head_and_packed_refs_invalidate_git_token() {
         ),
         "packed-refs move plus FETCH_HEAD never invalidated the token"
     );
-    // A nested suffix reference (`origin/feat/main`) must not mark branch `main` as pushed.
     let (repo2, input2) = setup_pr_repo(
         &fixture,
         "repo2",
@@ -1771,6 +1873,7 @@ fn null_cost_is_created_with_api_duration() {
 }
 
 #[test]
+#[cfg(unix)]
 fn trickle_descendant_cannot_extend_total_drain_deadline() {
     let fixture = Fixture::new();
     let command = fixture.command(&["--trickle-stdout", "--out", "start\n"]);
@@ -1826,8 +1929,6 @@ fn unrelated_packed_refs_mtime_does_not_invalidate_pr_cache() {
 #[test]
 fn child_exiting_without_reading_stdin_still_forwards_stdout() {
     let fixture = Fixture::new();
-    // Send >128 KiB so the write exceeds the OS pipe buffer and hits BrokenPipe when
-    // `--skip-stdin` exits immediately.
     let mut input = fixture.input("Gemini Fixture");
     input["padding"] = json!("x".repeat(200_000));
     let output = run_command(
@@ -1839,6 +1940,159 @@ fn child_exiting_without_reading_stdin_still_forwards_stdout() {
         String::from_utf8_lossy(&output.stdout),
         "broken pipe tolerated\n"
     );
+}
+
+#[test]
+fn ccline_directory_gate_skips_bridge_creation_but_keeps_session_metrics() {
+    let fixture = Fixture::new();
+    fs::remove_dir_all(&fixture.ccline).unwrap();
+    let conn = fixture.database(true);
+    add_step(&conn, 1, fixture.now_ms - 1000, 100, 900, 200, false);
+    add_gen_metadata(
+        &conn,
+        1,
+        &encode_gen_metadata(Some(150_000), Some(512_000), &[(Some(7), 150_000)], 0),
+    );
+    drop(conn);
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert!(!fixture.ccline.exists());
+    assert_eq!(captured["prompt_cache"]["requests"], 1);
+    assert_eq!(captured["cost"]["total_api_duration_ms"], 3250);
+    assert_eq!(captured["output_style"]["name"], "300 used");
+}
+
+#[test]
+fn ccline_home_override_and_missing_override_precedence() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(false);
+    add_step(&conn, 1, fixture.now_ms - 1000, 100, 900, 200, false);
+    drop(conn);
+    let input = fixture.input("Gemini Fixture");
+
+    let custom_home = fixture.home.join("custom-ccline");
+    fs::create_dir_all(&custom_home).unwrap();
+    let mut command = fixture.command(&[]);
+    command.env("CCLINE_HOME", &custom_home);
+    let output = run_command(command, &input);
+    assert!(output.status.success());
+    assert!(custom_home.join("bridge/fixture-session.json").exists());
+    assert!(!fixture.ccline.join("bridge").exists());
+
+    let missing_home = fixture.home.join("missing-ccline");
+    let mut command = fixture.command(&[]);
+    command.env("CCLINE_HOME", &missing_home);
+    let output = run_command(command, &input);
+    assert!(output.status.success());
+    assert!(!missing_home.exists());
+    assert!(!fixture.ccline.join("bridge").exists());
+}
+
+#[test]
+fn gen_metadata_breakdown_decodes_inline_and_large_blobs() {
+    let entries = [
+        (None, 1_000),
+        (Some(0), 500),
+        (Some(1), 8_500),
+        (Some(2), 12_000),
+        (Some(3), 4_000),
+        (Some(4), 6_000),
+        (Some(5), 3_000),
+        (Some(6), 5_000),
+        (Some(7), 110_000),
+        (Some(99), 999_999),
+    ];
+    for wal in [true, false] {
+        for padding_len in [0, 2_200_000] {
+            let fixture = Fixture::new();
+            let conn = fixture.database(wal);
+            add_step(&conn, 1, fixture.now_ms - 1000, 100, 900, 200, false);
+            let stale = encode_gen_metadata(Some(10), Some(100), &[(Some(7), 10)], 0);
+            let latest = encode_gen_metadata(Some(150_000), Some(512_000), &entries, padding_len);
+            if padding_len > 0 {
+                assert!(latest.len() > 2_097_152);
+            }
+            add_gen_metadata(&conn, 1, &stale);
+            add_gen_metadata(&conn, 2, &latest);
+            drop(conn);
+
+            fixture.render_json(&fixture.input("Gemini Fixture"));
+            let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+            let context = &bridge["context"];
+            assert_eq!(context["auto"], true, "wal={wal} pad={padding_len}");
+            assert_eq!(context["threshold"], 512_000, "wal={wal} pad={padding_len}");
+            assert_eq!(context["window"], 524_288, "wal={wal} pad={padding_len}");
+            assert_eq!(context["used"], 150_000, "wal={wal} pad={padding_len}");
+            assert_eq!(
+                context["categories"],
+                json!([
+                    {"name": "System prompt", "kind": "used", "tokens": 10_000},
+                    {"name": "System tools", "kind": "used", "tokens": 12_000},
+                    {"name": "Memory files", "kind": "used", "tokens": 4_000},
+                    {"name": "MCP tools", "kind": "used", "tokens": 6_000},
+                    {"name": "Skills", "kind": "used", "tokens": 3_000},
+                    {"name": "Custom agents", "kind": "used", "tokens": 5_000},
+                    {"name": "Messages", "kind": "used", "tokens": 110_000},
+                    {"name": "Free space", "kind": "free", "tokens": 374_288}
+                ]),
+                "wal={wal} pad={padding_len}"
+            );
+        }
+    }
+}
+
+#[test]
+fn gen_metadata_zero_totals_preserve_previous_context_values() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(false);
+    let mut chat_start = Vec::new();
+    for (used, maximum) in [(150_000, 512_000), (0, 0)] {
+        let mut context = Vec::new();
+        proto_varint(&mut context, 1, used);
+        proto_varint(&mut context, 4, maximum);
+        let mut entry = Vec::new();
+        proto_varint(&mut entry, 4, 1_000);
+        let mut categories = Vec::new();
+        proto_bytes(&mut categories, 1, &entry);
+        proto_bytes(&mut context, 3, &categories);
+        proto_bytes(&mut chat_start, 10, &context);
+    }
+    let mut model = Vec::new();
+    proto_bytes(&mut model, 9, &chat_start);
+    let mut metadata = Vec::new();
+    proto_bytes(&mut metadata, 1, &model);
+    add_gen_metadata(&conn, 1, &metadata);
+    drop(conn);
+
+    fixture.render_json(&fixture.input("Gemini Fixture"));
+    let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(bridge["context"]["used"], 150_000);
+    assert_eq!(bridge["context"]["threshold"], 512_000);
+}
+
+#[test]
+fn output_style_synthesizes_formatted_tokens_and_preserves_existing() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(false);
+    add_step(&conn, 1, fixture.now_ms - 1000, 1_000, 900, 500, false);
+
+    let mut input = fixture.input("Gemini Fixture");
+    input["output_style"] = json!({"name": "Concise"});
+    let preserved = fixture.render_json(&input);
+    assert_eq!(preserved["output_style"], json!({"name": "Concise"}));
+
+    input["output_style"] = Value::Null;
+    let synthesized = fixture.render_json(&input);
+    assert_eq!(synthesized["output_style"]["name"], "1.5k used");
+
+    for (tokens, expected) in [(245_000, "245k used"), (1_200_000, "1.2M used")] {
+        conn.execute(
+            "UPDATE steps SET metadata = ?1 WHERE idx = 1",
+            params![encode_step(fixture.now_ms - 1000, tokens, 0, 0, false)],
+        )
+        .unwrap();
+        let captured = fixture.render_json(&input);
+        assert_eq!(captured["output_style"]["name"], expected);
+    }
 }
 
 mod ccline_integration {
@@ -1863,7 +2117,10 @@ separator = " | "
 left = [
   { metric = "model" },
   { metric = "dir" },
-  { metric = "context.breakdown", format = "{messages}/{system}[ · {tools} used]" },
+  { metric = "context", format = "{tokens}/{window}" },
+  { metric = "context.breakdown", format = "{top} ({messages}/{system}/{tools}/{memory})" },
+  { metric = "context.to_compact" },
+  { metric = "output_style" },
   { metric = "cache", format = "[{left} · ]{hit}% hit[ · {cause}]" },
 ]
 right = []
@@ -1913,12 +2170,34 @@ left = [
         let conn = fixture.database(true);
         add_step(&conn, 1, fixture.now_ms - 30000, 0, 420000, 200, false);
         add_step(&conn, 2, fixture.now_ms - 1000, 420000, 0, 100, true);
+        add_gen_metadata(
+            &conn,
+            1,
+            &encode_gen_metadata(
+                Some(131_072),
+                Some(512_000),
+                &[
+                    (Some(1), 10_000),
+                    (Some(2), 12_000),
+                    (Some(3), 4_000),
+                    (Some(7), 105_000),
+                ],
+                0,
+            ),
+        );
         drop(conn);
         let input = fixture.input("Gemini Fixture");
         let text = render_with_ccline(&fixture, &input);
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 2, "{text}");
-        for expected in ["131k/524k · 420k used", "50% hit", "just missed 420k"] {
+        for expected in [
+            "131k/524k",
+            "msgs 105k · tools 12k · sys 10k (105k/10k/12k/4k)",
+            "381k to compact",
+            "420k used",
+            "50% hit",
+            "just missed 420k",
+        ] {
             assert!(lines[0].contains(expected), "{text}");
         }
         for expected in ["1.2s", "50 tok/s", "25%", "50%"] {
@@ -1942,7 +2221,8 @@ left = [
         input["cost"]["total_cost_usd"] = json!(1.25);
         input["context_window"]["total_output_tokens"] = json!(2000);
         let text = render_with_ccline(&fixture, &input);
-        assert!(text.contains("131k/524k · 133k used"), "{text}");
+        assert!(text.contains("131k/524k"), "{text}");
+        assert!(text.contains("133k used"), "{text}");
         let cache_prefix = text
             .lines()
             .next()

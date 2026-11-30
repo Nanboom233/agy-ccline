@@ -1,7 +1,4 @@
-//! Reads `.git` state for workspace metadata and caches PR/MR lookups without blocking foreground runs.
-//!
-//! Never spawns a `git` process. A detached self-reexecuted worker runs provider CLI
-//! lookups while the foreground reads cached records only.
+//! Direct `.git` workspace parsing and non-blocking cached PR/MR lookups.
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -15,31 +12,25 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 
-/// Repository identity and worktree facts for one checkout.
 pub(crate) struct GitMetadata {
     checkout_root: PathBuf,
-    pub(crate) branch: Option<String>,
-    /// Linked-worktree facts, present only for a verified `<commondir>/worktrees/<id>` layout.
+    branch: Option<String>,
     pub(crate) worktree: Option<WorktreeInfo>,
-    /// `origin` remote as `(host, owner, name)`. `owner` keeps GitLab subgroup path segments.
+    /// `(host, owner, name)` from `origin`; `owner` retains GitLab subgroup segments.
     pub(crate) repo: Option<(String, String, String)>,
     gitdir: PathBuf,
     commondir: PathBuf,
 }
 
-/// Verified linked-worktree metadata.
 pub(crate) struct WorktreeInfo {
     pub(crate) name: String,
     pub(crate) path: PathBuf,
     pub(crate) branch: Option<String>,
-    /// Present only for a non-bare main repository whose common directory is `.git`
-    /// without `core.worktree` redirection.
     pub(crate) original_cwd: Option<PathBuf>,
     pub(crate) original_branch: Option<String>,
 }
 
 struct BranchState {
-    /// FNV-1a token over head object ID, matching remote references, and `FETCH_HEAD` times.
     git_token: u64,
     has_remote_branch: bool,
 }
@@ -63,14 +54,12 @@ fn packed_entries(packed: &str) -> impl Iterator<Item = (&str, &str)> {
         .filter_map(|line| line.split_once(' '))
 }
 
-/// Extracts `<branch>` from `ref: refs/heads/<branch>`, keeping inner slashes.
 fn parse_head_branch(head: &str) -> Option<String> {
     let reference = head.strip_prefix("ref: refs/heads/")?;
     (!reference.is_empty() && !reference.contains(char::is_whitespace))
         .then(|| reference.to_owned())
 }
 
-/// Resolves a Git reference from loose files under `common` before `packed`.
 fn resolve_ref(common: &Path, reference: &str, packed: &str) -> Option<String> {
     if let Some(oid) = read_oid(&common.join(reference)) {
         return Some(oid);
@@ -104,11 +93,6 @@ struct CoreConfig {
     origin_url: Option<String>,
 }
 
-/// Scans `core.bare`, `core.worktree`, and `remote.origin.url` from git config text.
-///
-/// Section and key names ignore ASCII case while `"origin"` keeps case. Unquoted `#`/`;`
-/// comments end a value, double quotes allow `\"`/`\\`, bare keys mean `true`, and the last
-/// entry wins.
 fn scan_core_config(content: &str) -> CoreConfig {
     enum Section {
         Other,
@@ -166,7 +150,6 @@ fn scan_core_config(content: &str) -> CoreConfig {
     }
 }
 
-/// Evaluates Git boolean config syntax (`true`/`yes`/`on`/nonzero vs `false`/`no`/`off`/`0`/empty).
 fn config_bool(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     if matches!(lower.as_str(), "true" | "yes" | "on") {
@@ -208,9 +191,6 @@ fn unquote_value(raw: &str) -> String {
     out
 }
 
-/// Parses an `origin` URL (`http`/`https`/`ssh`/`git` or SCP-like `[user@]host:path`) into
-/// `(host, owner, name)`, keeping GitLab subgroups and rejecting `file://`, local paths,
-/// Windows drives, bracketed IPv6 literals, and invalid colon/port hosts.
 fn parse_remote_url(url: &str) -> Option<(String, String, String)> {
     let url = url.trim();
     if url.is_empty() || url.starts_with("file://") || url.contains(['[', ']']) {
@@ -234,13 +214,11 @@ fn parse_remote_url(url: &str) -> Option<(String, String, String)> {
         };
         (host, &authority_path[slash + 1..])
     } else {
-        // The SCP-like form requires `[user@]host:path` with no slash before `:`.
         let colon = url.find(':')?;
         let head = &url[..colon];
         if head.contains('/') || head.is_empty() {
             return None;
         }
-        // Reject single-letter Windows drive prefixes even on Unix input.
         if head.len() == 1 && head.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
             return None;
         }
@@ -269,7 +247,6 @@ struct GitLayout {
     checkout_root: PathBuf,
 }
 
-/// Strips a Windows verbatim drive prefix (`\\?\`) while keeping `\\?\UNC\` paths intact.
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     #[cfg(windows)]
     if let Some(raw) = path.to_str() {
@@ -282,11 +259,6 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Walks upward from `start` to the first `.git` directory or gitfile.
-///
-/// Canonicalizes gitfile, `commondir`, and backlink paths while keeping the caller's
-/// checkout root spelling. Verifies linked worktrees via `<commondir>/worktrees/<id>` and
-/// the backlink `gitdir` file.
 fn find_layout(start: &Path) -> Option<GitLayout> {
     for dir in start.ancestors() {
         let marker = dir.join(".git");
@@ -340,7 +312,7 @@ fn find_layout(start: &Path) -> Option<GitLayout> {
     None
 }
 
-/// Reads workspace metadata from `.git` files without scanning references or `FETCH_HEAD`.
+/// Reads [`GitMetadata`] from `.git` files without spawning `git`.
 pub(crate) fn read_workspace_metadata(start_dir: &Path) -> Option<GitMetadata> {
     let layout = find_layout(start_dir)?;
     let head = read_line(&layout.gitdir.join("HEAD"))?;
@@ -380,12 +352,6 @@ pub(crate) fn read_workspace_metadata(start_dir: &Path) -> Option<GitMetadata> {
     })
 }
 
-/// Scans branch references and `FETCH_HEAD` times for PR cache freshness.
-///
-/// Reads `packed-refs` at most once (returning `None` on non-`NotFound` I/O errors so
-/// unreadable files never produce false permanent `none` records). Loose references take
-/// precedence over packed entries. Excludes `packed-refs` modification time so unrelated
-/// repacks do not invalidate the token.
 fn read_branch_state(gitdir: &Path, commondir: &Path, branch: &str) -> Option<BranchState> {
     let packed_bytes = match fs::read(commondir.join("packed-refs")) {
         Ok(bytes) => bytes,
@@ -394,8 +360,6 @@ fn read_branch_state(gitdir: &Path, commondir: &Path, branch: &str) -> Option<Br
     };
     let packed = String::from_utf8_lossy(&packed_bytes);
     let head_oid = resolve_ref(commondir, &format!("refs/heads/{branch}"), &packed);
-    // Match only `refs/remotes/<single-component-remote>/<branch>`. Loose entries insert
-    // first so packed entries fill vacant slots only.
     let mut remotes: BTreeMap<String, String> = BTreeMap::new();
     let loose_root = commondir.join("refs/remotes");
     if let Ok(entries) = fs::read_dir(&loose_root) {
@@ -450,7 +414,6 @@ fn read_branch_state(gitdir: &Path, commondir: &Path, branch: &str) -> Option<Br
     })
 }
 
-/// Computes the 16-hex-digit user hash from `home`, falling back to `USER`/`USERNAME` or `"default"`.
 fn user_hash(home: Option<&Path>) -> String {
     let hash = home
         .map(|path| fnv1a_with(path.as_os_str().as_encoded_bytes(), FNV_OFFSET))
@@ -482,10 +445,6 @@ fn is_valid_dir(meta: &fs::Metadata, mode: u32) -> bool {
     true
 }
 
-/// Verifies or creates one real non-symlink directory with the required Unix mode.
-///
-/// Rejects symlinks, non-directories, and group/world-accessible `0o700` directories.
-/// Tolerates concurrent `AlreadyExists` races by verifying the resulting entry.
 fn ensure_dir(path: &Path, mode: u32) -> Option<PathBuf> {
     match fs::symlink_metadata(path) {
         Ok(meta) => return is_valid_dir(&meta, mode).then(|| path.to_path_buf()),
@@ -517,7 +476,6 @@ fn ensure_dir(path: &Path, mode: u32) -> Option<PathBuf> {
     is_valid_dir(&meta, mode).then(|| path.to_path_buf())
 }
 
-/// Verifies and returns `<temp_dir>/agy-ccline/pr/<user_hash>` (`0o1777` shared parents, `0o700` leaf on Unix).
 fn cache_dir(home: Option<&Path>) -> Option<PathBuf> {
     let temp = std::env::temp_dir();
     let root = ensure_dir(&temp.join("agy-ccline"), 0o1777)?;
@@ -598,7 +556,6 @@ impl<'a> Identity<'a> {
     }
 
     fn key(&self) -> String {
-        // Length prefixes prevent collisions across concatenated fields.
         let mut hash = FNV_OFFSET;
         for part in [
             self.provider.tag(),
@@ -621,7 +578,6 @@ struct CacheRecord {
     pr: Option<Value>,
 }
 
-/// Parses a cache file when its schema version, identity, and `open`/`pr` invariant match.
 fn read_record(path: &Path, identity: &Identity) -> Option<CacheRecord> {
     let content = fs::read_to_string(path).ok()?;
     let mut value: Value = serde_json::from_str(&content).ok()?;
@@ -657,10 +613,6 @@ fn read_record(path: &Path, identity: &Identity) -> Option<CacheRecord> {
     })
 }
 
-/// Checks whether a cache record requires a refresh.
-///
-/// Missing records refresh at once. `unavailable` and `error` wait for `refresh_at`.
-/// Live records (`open`, `none`) refresh on expiry or a changed `git_token`.
 fn needs_refresh(
     record: Option<&CacheRecord>,
     now: u64,
@@ -685,11 +637,7 @@ fn open_lock(cache_dir: &Path, key: &str) -> Option<File> {
         .ok()
 }
 
-/// Returns a cached `open` PR without blocking on network or CLI calls.
-///
-/// Validates branch, repository, and provider before touching the cache directory. Probes
-/// `<hash>.lock` without blocking and spawns a detached worker on miss or refresh. The worker
-/// enforces mutual exclusion with `try_lock`.
+/// Returns a cached open PR for [`GitMetadata`] and starts a detached refresh when stale.
 pub(crate) fn resolve_pr(git_meta: &GitMetadata, home: Option<&Path>, now: u64) -> Option<Value> {
     let identity = Identity::from_meta(git_meta)?;
     let cache_dir = cache_dir(home)?;
@@ -711,7 +659,6 @@ pub(crate) fn resolve_pr(git_meta: &GitMetadata, home: Option<&Path>, now: u64) 
     record.filter(|r| r.state == "open").and_then(|r| r.pr)
 }
 
-/// Starts the current executable as a detached worker with null `stdin`/`stdout`/`stderr`.
 fn spawn_worker(cache_dir: &Path, git_meta: &GitMetadata, identity: &Identity) {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -733,25 +680,18 @@ fn spawn_worker(cache_dir: &Path, git_meta: &GitMetadata, identity: &Identity) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW | DETACHED_PROCESS.
+        // CREATE_NO_WINDOW | DETACHED_PROCESS
         command.creation_flags(0x08000000 | 0x00000008);
     }
     let _ = command.spawn();
 }
 
 struct CliOutput {
-    /// Exit code, or `None` when the child timed out or a pipe never closed.
     status: Option<i32>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
 }
 
-/// Runs one provider CLI non-interactively with null `stdin` and a 10-second deadline
-/// (1, 2, 4, 8 ms poll backoff capped at 25 ms).
-///
-/// When `capture_output` is false, `stdout`/`stderr` go to null so authentication tokens
-/// never enter process memory. When true, both pipes drain into 64 KiB caps and missing EOF
-/// within 200 ms after exit yields `status: None`.
 fn run_cli(command: &mut Command, capture_output: bool) -> Result<CliOutput, std::io::Error> {
     command.stdin(Stdio::null());
     if capture_output {
@@ -808,7 +748,6 @@ fn run_cli(command: &mut Command, capture_output: bool) -> Result<CliOutput, std
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     if status.is_none() {
-        // Skip the drain wait after a timeout or poll error.
         return Ok(CliOutput {
             status,
             stdout,
@@ -817,8 +756,6 @@ fn run_cli(command: &mut Command, capture_output: bool) -> Result<CliOutput, std
     }
     let mut missing_eof = false;
     if let (Some(out_rx), Some(err_rx)) = (out_rx, err_rx) {
-        // A descendant can inherit the pipes and hold them open. Bound the drain so
-        // the worker never hangs or holds the lock indefinitely.
         let drain_budget =
             Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now()));
         let drain_deadline = Instant::now() + drain_budget;
@@ -838,8 +775,6 @@ fn run_cli(command: &mut Command, capture_output: bool) -> Result<CliOutput, std
     })
 }
 
-/// Captures up to 64 KiB from one pipe, then drains excess bytes to `io::sink()` so
-/// verbose child output cannot deadlock on a full pipe.
 fn capture_pipe(pipe: Option<impl Read>, tx: mpsc::SyncSender<Vec<u8>>) {
     let Some(mut pipe) = pipe else {
         return;
@@ -850,7 +785,6 @@ fn capture_pipe(pipe: Option<impl Read>, tx: mpsc::SyncSender<Vec<u8>>) {
     let _ = tx.send(buffer);
 }
 
-/// Runs the offline CLI install and authentication precheck with null stdio.
 fn precheck(provider: Provider, host: &str) -> bool {
     let mut command = Command::new(provider.cli());
     match provider {
@@ -866,10 +800,6 @@ fn precheck(provider: Provider, host: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Translates `gh pr view` output into `(state, pr)`.
-///
-/// Maps invalid or incomplete exit-zero JSON to `error`, and reserves `none` for a valid
-/// non-open PR state or explicit no-PR stderr.
 fn parse_github(status: i32, output: &CliOutput) -> (&'static str, Option<Value>) {
     if status == 0 {
         let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&output.stdout) else {
@@ -910,10 +840,6 @@ fn parse_github(status: i32, output: &CliOutput) -> (&'static str, Option<Value>
     ("error", None)
 }
 
-/// Translates `glab mr list` output into `(state, pr)`.
-///
-/// Maps invalid or incomplete exit-zero JSON (including missing or non-string `state`) to
-/// `error`, and reserves `none` for an empty array or valid non-open MR state.
 fn parse_gitlab(status: i32, output: &CliOutput) -> (&'static str, Option<Value>) {
     if status == 0 {
         let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&output.stdout) else {
@@ -952,10 +878,7 @@ fn parse_gitlab(status: i32, output: &CliOutput) -> (&'static str, Option<Value>
     ("error", None)
 }
 
-/// Runs the detached worker for `[cache_dir, checkout_root, branch]` after `argv[0]`.
-///
-/// Acquires `<hash>.lock` before scanning references so losing workers skip `packed-refs`,
-/// and exits silently if branch, repository, or `git_token` changes during lookup.
+/// Runs the detached PR lookup worker for `[cache_dir, checkout_root, branch]` after `argv[0]`.
 pub(crate) fn run_pr_worker_from_args(args: impl Iterator<Item = OsString>) {
     let args: Vec<OsString> = args.skip(1).collect();
     if args.len() != 3 {
@@ -983,7 +906,7 @@ pub(crate) fn run_pr_worker_from_args(args: impl Iterator<Item = OsString>) {
     if lock.try_lock().is_err() {
         return;
     }
-    // Hold the lock until process exit.
+    // Hold file lock until publication completes.
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -1049,7 +972,6 @@ pub(crate) fn run_pr_worker_from_args(args: impl Iterator<Item = OsString>) {
     }
     command.current_dir(&checkout_root);
     let output = run_cli(&mut command, true);
-    // Abort publication when branch, repository, or branch token changed during lookup.
     let Some(post_meta) = read_workspace_metadata(&checkout_root) else {
         return;
     };

@@ -1,8 +1,4 @@
-//! Enriches Claude Code statusline payloads and runs target statusline commands.
-//!
-//! Validates `agy-ccline -- <target> [args...]`, reads `.git` and session SQLite state
-//! synchronously, maintains the `ccline` bridge file, resolves cached PR metadata without
-//! blocking, and forwards enriched JSON to the target's `stdin`.
+//! Enriches Claude Code statusline JSON and runs a target statusline command.
 mod db;
 mod git;
 mod metrics;
@@ -25,10 +21,6 @@ fn resolve_home_dir() -> Option<PathBuf> {
     home.filter(|value| !value.is_empty()).map(PathBuf::from)
 }
 
-/// Validates a session identifier as a safe `ccline` bridge key (max 80 ASCII `[A-Za-z0-9_-]`).
-///
-/// Rejects path separators, null bytes, and Windows reserved device names on both the raw
-/// stem and the filtered bridge key.
 fn validate_session_id(session_id: &str) -> Option<String> {
     let component = Path::new(session_id).components().next();
     let normal = matches!(component, Some(Component::Normal(_)));
@@ -54,8 +46,7 @@ fn validate_session_id(session_id: &str) -> Option<String> {
     (!safe_session_key.is_empty() && !is_device(&safe_session_key)).then_some(safe_session_key)
 }
 
-/// Recomputes `total_input_tokens` from a finite, non-negative `used_percentage` and
-/// returns `[current, window, fallback_usage]` when `context_window_size > 0`.
+/// Recomputes `total_input_tokens` from `used_percentage` and returns `[current, window, fallback_usage]`.
 fn resolve_input_context(object: &mut Map<String, Value>) -> Option<[u64; 3]> {
     let context = object
         .get_mut("context_window")
@@ -92,23 +83,80 @@ fn resolve_input_context(object: &mut Map<String, Value>) -> Option<[u64; 3]> {
     ])
 }
 
-/// Builds the `ccline` bridge context object, omitting `System tools` when `used` is zero.
-fn serialize_bridge_context([current, window, used]: [u64; 3]) -> Value {
-    let mut categories = vec![
-        json!({"name": "Window", "kind": "used", "tokens": window}),
-        json!({"name": "Messages", "kind": "used", "tokens": current}),
-        json!({"name": "System prompt", "kind": "other", "tokens": window}),
-    ];
-    if used > 0 {
-        categories.push(json!({"name": "System tools", "kind": "other", "tokens": used}));
+fn format_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
     }
-    json!({"window": window, "used": current, "categories": categories})
+    if (99_950..999_500).contains(&tokens) {
+        return format!("{}k", (tokens as f64 / 1000.0).round() as u64);
+    }
+    let (divisor, suffix) = if tokens < 99_950 {
+        (100.0, "k")
+    } else {
+        (100_000.0, "M")
+    };
+    let tenths = (tokens as f64 / divisor).round() as u64;
+    if tenths.is_multiple_of(10) {
+        format!("{}{suffix}", tenths / 10)
+    } else {
+        format!("{}.{}{suffix}", tenths / 10, tenths % 10)
+    }
 }
 
-/// Writes JSON atomically through an exclusively created sibling temporary file.
-///
-/// Uses `create_new` (mode `0o600` on Unix) so pre-existing paths or symlinks fail without
-/// truncation or removal, and removes the temporary file only when a post-create step fails.
+fn serialize_bridge_context(
+    input_context: Option<[u64; 2]>,
+    breakdown: Option<&db::ContextBreakdown>,
+) -> Option<Value> {
+    const CATEGORY_NAMES: [&str; 7] = [
+        "System prompt",
+        "System tools",
+        "Memory files",
+        "MCP tools",
+        "Skills",
+        "Custom agents",
+        "Messages",
+    ];
+    let (used, window, mut categories) =
+        if let Some(b) = breakdown.filter(|b| b.categories.iter().any(|&tokens| tokens > 0)) {
+            let categories: Vec<Value> = CATEGORY_NAMES
+                .into_iter()
+                .zip(b.categories)
+                .filter(|&(_, tokens)| tokens > 0)
+                .map(|(name, tokens)| json!({"name": name, "kind": "used", "tokens": tokens}))
+                .collect();
+            let used = b
+                .estimated_tokens_used
+                .or_else(|| input_context.map(|[current, _]| current))
+                .unwrap_or_else(|| b.categories.iter().copied().fold(0u64, u64::saturating_add));
+            let window = input_context
+                .map(|[_, window]| window)
+                .or(b.max_context_tokens);
+            (used, window, categories)
+        } else {
+            let [current, window] = input_context?;
+            (
+                current,
+                Some(window),
+                vec![json!({"name": "Messages", "kind": "used", "tokens": current})],
+            )
+        };
+    let mut map = Map::new();
+    map.insert("auto".to_owned(), json!(true));
+    if let Some(threshold) = breakdown.and_then(|b| b.max_context_tokens) {
+        map.insert("threshold".to_owned(), json!(threshold));
+    }
+    if let Some(window) = window {
+        map.insert("window".to_owned(), json!(window));
+        if window > used {
+            categories.push(json!({"name": "Free space", "kind": "free", "tokens": window - used}));
+        }
+    }
+    map.insert("used".to_owned(), json!(used));
+    map.insert("categories".to_owned(), Value::Array(categories));
+    Some(Value::Object(map))
+}
+
+/// Writes JSON atomically through an exclusive sibling temporary file (`0o600` on Unix).
 pub(crate) fn write_json_atomic(path: &Path, value: &Value) -> Option<()> {
     let temporary_path = path.with_extension(format!("{}.tmp", std::process::id()));
     let open_temp = || {
@@ -150,23 +198,42 @@ fn expand_home(target: OsString, home: Option<&Path>) -> OsString {
     }
 }
 
+fn sanitize_diagnostic(value: &OsStr) -> String {
+    value
+        .to_string_lossy()
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
 fn main() {
-    // Worker dispatch runs before any user-facing validation.
+    // Internal PR worker dispatch runs before CLI parsing.
     if std::env::var_os("AGY_CCLINE_PR_WORKER").as_deref() == Some(OsStr::new("1")) {
         git::run_pr_worker_from_args(std::env::args_os());
         return;
     }
-    let args: Vec<OsString> = std::env::args_os().collect();
-    if args.get(1).is_some_and(|arg| arg != OsStr::new("--")) {
-        println!("agy-ccline: expected '--' before target; use agy-ccline -- <target> [args...]");
+    let mut args = std::env::args_os().skip(1);
+    let target = match args.next() {
+        Some(arg) if arg == OsStr::new("--") => args.next(),
+        Some(arg) if arg == OsStr::new("-h") || arg == OsStr::new("--help") => {
+            println!("usage: agy-ccline [--] <target> [args...]");
+            return;
+        }
+        Some(arg) if arg.as_encoded_bytes().starts_with(b"-") && arg != OsStr::new("-") => {
+            let option = sanitize_diagnostic(&arg);
+            println!(
+                "agy-ccline: unknown option '{option}'; use agy-ccline [--] <target> [args...]"
+            );
+            return;
+        }
+        target => target,
+    };
+    let Some(target) = target.filter(|arg| !arg.is_empty()) else {
+        println!("agy-ccline: missing target command; use agy-ccline [--] <target> [args...]");
         return;
-    }
-    if args.get(2).is_none_or(|arg| arg.is_empty()) {
-        println!("agy-ccline: missing target command; use agy-ccline -- <target> [args...]");
-        return;
-    }
+    };
     let home = resolve_home_dir();
-    let target = expand_home(args[2].clone(), home.as_deref());
+    let target = expand_home(target, home.as_deref());
     let mut raw_input = Vec::new();
     if std::io::stdin().lock().read_to_end(&mut raw_input).is_err() {
         return;
@@ -213,81 +280,83 @@ fn main() {
         .unwrap_or(0);
     let now_secs = (now_ms / 1000) as u64;
 
-    // Database, home, and bridge errors never block the child spawn.
     let session_metrics = (|| {
         let session_id = session_id.as_deref()?;
         let safe_session_key = validate_session_id(session_id)?;
         let home = home.as_deref()?;
-        let ccline = home.join(".claude").join("ccline");
+        let ccline_home = std::env::var_os("CCLINE_HOME")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".claude").join("ccline"));
+        let bridge_path = ccline_home.is_dir().then(|| {
+            ccline_home
+                .join("bridge")
+                .join(format!("{safe_session_key}.json"))
+        });
         let conversations = home.join(".gemini/antigravity-cli/conversations");
         let db_path = conversations.join(format!("{session_id}.db"));
         let wal_path = conversations.join(format!("{session_id}.db-wal"));
-        let bridge_path = ccline
-            .join("bridge")
-            .join(format!("{safe_session_key}.json"));
         let folded = db::fold_session_steps(
             &db_path,
             &wal_path,
+            bridge_path.is_some(),
             |modified_ms| metrics::MetricsAccumulator::new(modified_ms, now_ms),
             |accumulator, step| accumulator.fold(step),
         )
         .inspect_err(|error| {
-            if !db::is_sqlite_busy(error) {
-                let _ = fs::remove_file(&bridge_path);
+            if let Some(path) = &bridge_path {
+                if !db::is_sqlite_busy(error) {
+                    let _ = fs::remove_file(path);
+                }
             }
         })
         .ok()?;
-        let metrics = folded
-            .map(metrics::MetricsAccumulator::finish)
+        let (metrics, breakdown) = folded
+            .map(|(accumulator, breakdown)| (accumulator.finish(), breakdown))
             .unwrap_or_default();
-        let bridge_context = input_context.map(|[current, window, fallback]| {
-            let used = if metrics.requests > 0 {
-                metrics.uncached_input.saturating_add(metrics.total_output)
-            } else {
-                fallback
-            };
-            [current, window, used]
-        });
-        if bridge_context.is_some() || metrics.turn.is_some() {
-            let mut bridge = json!({"v": 1, "session": session_id, "updated_at": now_ms});
-            if let Some(turn) = &metrics.turn {
-                let mut value =
-                    json!({"model": model_label, "ttft_ms": turn.ttft_ms, "tps": turn.tps});
-                if let Some((duration_ms, output_tokens, ended_at)) = turn.completed {
-                    value["duration_ms"] = json!(duration_ms);
-                    value["output_tokens"] = json!(output_tokens);
-                    value["ended_at"] = json!(ended_at);
+        if let Some(bridge_path) = &bridge_path {
+            let bridge_context = serialize_bridge_context(
+                input_context.map(|[current, window, _]| [current, window]),
+                breakdown.as_ref(),
+            );
+            if bridge_context.is_some() || metrics.turn.is_some() {
+                let mut bridge = json!({"v": 1, "session": session_id, "updated_at": now_ms});
+                if let Some(turn) = &metrics.turn {
+                    let mut value =
+                        json!({"model": model_label, "ttft_ms": turn.ttft_ms, "tps": turn.tps});
+                    if let Some((duration_ms, output_tokens, ended_at)) = turn.completed {
+                        value["duration_ms"] = json!(duration_ms);
+                        value["output_tokens"] = json!(output_tokens);
+                        value["ended_at"] = json!(ended_at);
+                    }
+                    bridge["turn"] = value;
                 }
-                bridge["turn"] = value;
+                if let Some(context) = bridge_context {
+                    bridge["context"] = context;
+                }
+                let prior = fs::read(bridge_path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                let unchanged = prior.as_ref().is_some_and(|prior| {
+                    ["v", "session", "context", "turn"]
+                        .into_iter()
+                        .all(|key| prior[key] == bridge[key])
+                        && prior["updated_at"]
+                            .as_i64()
+                            .is_some_and(|updated_at| now_ms.saturating_sub(updated_at) < 3_600_000)
+                });
+                if !unchanged {
+                    write_json_atomic(bridge_path, &bridge);
+                }
+            } else {
+                let _ = fs::remove_file(bridge_path);
             }
-            if let Some(context) = bridge_context {
-                bridge["context"] = serialize_bridge_context(context);
-            }
-            let prior = fs::read(&bridge_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-            // Refresh the bridge when `updated_at` is one hour stale, inside the six-hour `ccline` limit.
-            let unchanged = prior.as_ref().is_some_and(|prior| {
-                ["v", "session", "context", "turn"]
-                    .into_iter()
-                    .all(|key| prior[key] == bridge[key])
-                    && prior["updated_at"]
-                        .as_i64()
-                        .is_some_and(|updated_at| now_ms.saturating_sub(updated_at) < 3_600_000)
-            });
-            if !unchanged {
-                write_json_atomic(&bridge_path, &bridge);
-            }
-        } else {
-            let _ = fs::remove_file(&bridge_path);
         }
         Some(metrics)
     })();
 
     object.insert("version".to_owned(), json!("2.1.295"));
     {
-        // Trim a matching trailing `(<effort>)` from `display_name` so renderers do not
-        // duplicate `effort.level`.
         if object.get("effort").is_none_or(Value::is_null) {
             let effort = if let Some(Value::Object(model)) = object.get_mut("model") {
                 let effort = model
@@ -413,20 +482,7 @@ fn main() {
                 });
                 if let Some((miss_seconds, lost_tokens, latest)) = state.last_miss {
                     if let Ok(miss_secs) = u64::try_from(miss_seconds) {
-                        let tokens = if (99_950..999_500).contains(&lost_tokens) {
-                            format!("{}k", (lost_tokens as f64 / 1000.0).round() as u64)
-                        } else {
-                            let (divisor, suffix) = match lost_tokens {
-                                ..99_950 => (100.0, "k"),
-                                _ => (100_000.0, "M"),
-                            };
-                            let tenths = (lost_tokens as f64 / divisor).round() as u64;
-                            if tenths.is_multiple_of(10) {
-                                format!("{}{suffix}", tenths / 10)
-                            } else {
-                                format!("{}.{}{suffix}", tenths / 10, tenths % 10)
-                            }
-                        };
+                        let tokens = format_tokens(lost_tokens);
                         let elapsed = now_secs.saturating_sub(miss_secs);
                         let age = match elapsed {
                             ..60 if latest => "just".to_owned(),
@@ -441,6 +497,18 @@ fn main() {
                 }
                 object.insert("prompt_cache".to_owned(), cache);
             }
+        }
+        let session_used = session_metrics
+            .as_ref()
+            .filter(|metrics| metrics.requests > 0)
+            .map(|metrics| metrics.uncached_input.saturating_add(metrics.total_output))
+            .or_else(|| input_context.map(|[_, _, fallback]| fallback))
+            .unwrap_or(0);
+        if object.get("output_style").is_none_or(Value::is_null) && session_used > 0 {
+            object.insert(
+                "output_style".to_owned(),
+                json!({"name": format!("{} used", format_tokens(session_used))}),
+            );
         }
     }
 
@@ -506,7 +574,7 @@ fn main() {
 
     let mut command = Command::new(&target);
     command
-        .args(&args[3..])
+        .args(args)
         .env_remove("AGY_CCLINE_PR_WORKER")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -517,13 +585,8 @@ fn main() {
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(_) => {
-            let target_label: String = Path::new(&target)
-                .file_name()
-                .unwrap_or(target.as_os_str())
-                .to_string_lossy()
-                .chars()
-                .map(|ch| if ch.is_control() { ' ' } else { ch })
-                .collect();
+            let target_label =
+                sanitize_diagnostic(Path::new(&target).file_name().unwrap_or(target.as_os_str()));
             println!("agy-ccline: failed to start {target_label}");
             return;
         }
@@ -531,8 +594,7 @@ fn main() {
     let Some(mut stdout) = child.stdout.take() else {
         return;
     };
-    // A detached child can inherit `stdout` and hold the pipe open after the target exits.
-    // Read chunks on a separate thread so the main thread can wait for the target itself.
+    // Dedicated reader thread decouples child wait from inherited stdout pipes.
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
         let mut buffer = [0; 8192];
@@ -553,9 +615,7 @@ fn main() {
         return;
     };
     let mut stdin = BufWriter::new(stdin);
-    // A target that exits 0 without reading `stdin` (for example a static script) closes
-    // the pipe early. `BrokenPipe` is not a failure. Always drop `stdin` for EOF and reap
-    // the child so its `stdout` forwards on exit 0.
+    // Ignore early BrokenPipe on exit-0 targets and drop stdin for EOF before waiting.
     if serde_json::to_writer(&mut stdin, &input).is_ok() {
         let _ = stdin.flush();
     }
@@ -566,8 +626,7 @@ fn main() {
     if !status.success() {
         return;
     }
-    // One total 50 ms deadline covers the whole drain. A continuous trickle cannot
-    // extend it, and a detached grandchild never stalls the exit.
+    // Cap post-exit stdout draining to one 50 ms total deadline.
     let deadline = std::time::Instant::now() + Duration::from_millis(50);
     let mut output = Vec::new();
     loop {

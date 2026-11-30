@@ -1,31 +1,40 @@
-//! Reads session planner rows and checkpoints from SQLite databases without writes.
-//!
-//! Provides read-only and conditional immutable-mode access to `steps` tables, decodes
-//! protobuf metadata for token usage and timestamps, and classifies `SQLITE_BUSY` errors
-//! so callers can keep existing bridge state.
-use rusqlite::{Connection, ErrorCode, OpenFlags, Result};
+//! Read-only SQLite access and protobuf decoding for session steps and context breakdowns.
+use rusqlite::blob::Blob;
+use rusqlite::{Connection, DatabaseName, ErrorCode, OpenFlags, Result};
 use std::fs;
 use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
+const BREAKDOWN_INLINE_LIMIT: i64 = 2_097_152;
+const CHAT_START_LIMIT: usize = 1_048_576;
+/// Maximum protobuf field headers scanned per blob.
+const BLOB_HEADER_LIMIT: usize = 16_384;
+
+#[derive(Default)]
+pub(crate) struct ContextBreakdown {
+    pub(crate) estimated_tokens_used: Option<u64>,
+    pub(crate) max_context_tokens: Option<u64>,
+    /// `[system_prompt, system_tools, memory_files, mcp_tools, skills, custom_agents, messages]`.
+    pub(crate) categories: [u64; 7],
+}
+
 #[derive(Default)]
 pub(crate) struct StepMetadata {
-    /// Created, viewable, and finished times in Unix milliseconds.
+    /// `[created_ms, viewable_ms, finished_ms]` in Unix milliseconds.
     pub(crate) timestamps_ms: [Option<i64>; 3],
-    /// Input, output, cached, thinking, and response token counts.
+    /// `[input, output, cached, thinking, response]` token counts.
     pub(crate) usage: [u64; 5],
 }
 
 pub(crate) struct Step {
-    /// `true` for planner rows, `false` for checkpoints.
+    /// `true` for planner rows; `false` for checkpoints.
     pub(crate) planner: bool,
-    /// Planner status is `3` or `8`. Checkpoints use `0`.
+    /// Planner status (`3` completed, `8` in progress); `0` for checkpoints.
     pub(crate) status: i64,
     pub(crate) metadata: Option<StepMetadata>,
 }
 
-/// Returns metadata for a regular file, `None` when absent, or `InvalidPath` for non-regular entries.
 fn inspect_file(path: &Path) -> Result<Option<fs::Metadata>> {
     match fs::metadata(path) {
         Ok(metadata) if metadata.is_file() => Ok(Some(metadata)),
@@ -34,7 +43,6 @@ fn inspect_file(path: &Path) -> Result<Option<fs::Metadata>> {
     }
 }
 
-/// Builds a `?immutable=1` SQLite file URI, normalizing Windows paths and encoding literal Unix backslashes as `%5C`.
 fn build_immutable_sqlite_uri(path: &Path) -> Option<String> {
     let absolute = std::path::absolute(path).ok()?;
     let raw = absolute.to_str()?;
@@ -65,7 +73,6 @@ fn build_immutable_sqlite_uri(path: &Path) -> Option<String> {
     Some(format!("{prefix}{encoded}?immutable=1"))
 }
 
-/// Reads one unsigned LEB128 varint, rejecting truncation and tenth bytes above `1`.
 fn decode_varint(cursor: &mut &[u8]) -> Option<u64> {
     let mut value = 0;
     for shift in (0..70).step_by(7) {
@@ -79,7 +86,6 @@ fn decode_varint(cursor: &mut &[u8]) -> Option<u64> {
     None
 }
 
-/// Decodes one protobuf field for wire types `0`, `1`, `2`, and `5`, borrowing wire-type `2` slices from `cursor`.
 fn decode_proto_field<'a>(cursor: &mut &'a [u8]) -> Option<(u64, u8, u64, &'a [u8])> {
     let key = decode_varint(cursor)?;
     (key >> 3 != 0).then_some(())?;
@@ -99,7 +105,10 @@ fn decode_proto_field<'a>(cursor: &mut &'a [u8]) -> Option<(u64, u8, u64, &'a [u
     Some((key >> 3, wire_type, number, bytes))
 }
 
-/// Decodes `CortexStepMetadata` timestamp fields `1`, `6`, `7` and usage field `9` without copying `blob`.
+/// Decodes `CortexStepMetadata` timestamps and token usage.
+///
+/// Wire tags: timestamps `1`, `6`, `7` (`1` seconds, `2` nanoseconds);
+/// usage `9` (`2` input, `3` output, `5` cached, `9` thinking, `10` response).
 fn decode_step_metadata(mut blob: &[u8]) -> Option<StepMetadata> {
     let mut metadata = StepMetadata::default();
     while !blob.is_empty() {
@@ -133,7 +142,167 @@ fn decode_step_metadata(mut blob: &[u8]) -> Option<StepMetadata> {
     Some(metadata)
 }
 
-/// Checks whether `error` is `SQLITE_BUSY` or `SQLITE_LOCKED`.
+/// Decodes `ContextWindowMetadata` (`f10`) inside `ChatStartMetadata` (`f9`).
+///
+/// Wire tags: `1` used tokens, `4` maximum tokens, `3 -> 1 -> (2 category, 4 tokens)`.
+/// Categories `0` and `1` map to slot `0`; `2..=7` map to slots `1..=6`.
+fn decode_chat_start_metadata(mut blob: &[u8]) -> Option<ContextBreakdown> {
+    let mut breakdown = ContextBreakdown::default();
+    while !blob.is_empty() {
+        let (field_id, wire_type, _, mut context_bytes) = decode_proto_field(&mut blob)?;
+        if field_id != 10 || wire_type != 2 {
+            continue;
+        }
+        while !context_bytes.is_empty() {
+            let (id, wire, value, mut bytes) = decode_proto_field(&mut context_bytes)?;
+            match (id, wire) {
+                (1, 0) if value > 0 => breakdown.estimated_tokens_used = Some(value),
+                (4, 0) if value > 0 => breakdown.max_context_tokens = Some(value),
+                _ => {}
+            }
+            if id != 3 || wire != 2 {
+                continue;
+            }
+            while !bytes.is_empty() {
+                let (entry_id, entry_wire, _, mut entry) = decode_proto_field(&mut bytes)?;
+                if entry_id != 1 || entry_wire != 2 {
+                    continue;
+                }
+                let mut category = 0;
+                let mut tokens = 0;
+                while !entry.is_empty() {
+                    let (k, w, v, _) = decode_proto_field(&mut entry)?;
+                    match (k, w) {
+                        (2, 0) => category = v,
+                        (4, 0) => tokens = v,
+                        _ => {}
+                    }
+                }
+                let slot = match category {
+                    0 | 1 => Some(0),
+                    2..=7 => Some(category as usize - 1),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    breakdown.categories[slot] = breakdown.categories[slot].saturating_add(tokens);
+                }
+            }
+        }
+    }
+    (breakdown.estimated_tokens_used.is_some()
+        || breakdown.max_context_tokens.is_some()
+        || breakdown.categories.iter().any(|&tokens| tokens > 0))
+    .then_some(breakdown)
+}
+
+fn find_blob_field(
+    blob: &Blob<'_>,
+    mut offset: usize,
+    end: usize,
+    target_field: u64,
+    remaining_fields: &mut usize,
+) -> Option<(usize, usize)> {
+    // Two 10-byte varints (tag plus length or value) fit in 24 bytes.
+    let mut header = [0u8; 24];
+    while offset < end {
+        if *remaining_fields == 0 {
+            return None;
+        }
+        *remaining_fields -= 1;
+
+        let window = (end - offset).min(header.len());
+        let read = blob.read_at(&mut header[..window], offset).ok()?;
+        if read == 0 {
+            return None;
+        }
+        let mut cursor = &header[..read];
+        let key = decode_varint(&mut cursor)?;
+        let field_id = key >> 3;
+        if field_id == 0 {
+            return None;
+        }
+        let wire_type = (key & 7) as u8;
+        match wire_type {
+            0 => {
+                decode_varint(&mut cursor)?;
+                offset = offset.checked_add(read - cursor.len())?;
+            }
+            1 | 5 => {
+                let fixed_len = if wire_type == 1 { 8 } else { 4 };
+                offset = offset
+                    .checked_add(read - cursor.len())?
+                    .checked_add(fixed_len)?;
+            }
+            2 => {
+                let payload_len = usize::try_from(decode_varint(&mut cursor)?).ok()?;
+                let payload_start = offset.checked_add(read - cursor.len())?;
+                let payload_end = payload_start.checked_add(payload_len)?;
+                if payload_end > end {
+                    return None;
+                }
+                if field_id == target_field {
+                    return Some((payload_start, payload_len));
+                }
+                offset = payload_end;
+            }
+            _ => return None,
+        }
+        if offset > end {
+            return None;
+        }
+    }
+    None
+}
+
+/// Reads `gen_metadata` wire path `1 -> 9` inline (`<= 2 MiB`) or with `blob_open`.
+fn read_context_breakdown(connection: &Connection) -> Option<ContextBreakdown> {
+    let mut statement = connection
+        .prepare(
+            "SELECT rowid, length(data), CASE WHEN length(data) <= ?1 THEN data END FROM gen_metadata ORDER BY idx DESC LIMIT 1",
+        )
+        .ok()?;
+    let mut rows = statement.query([BREAKDOWN_INLINE_LIMIT]).ok()?;
+    let row = rows.next().ok()??;
+    let rowid: i64 = row.get(0).ok()?;
+    let data_len: i64 = row.get::<_, Option<i64>>(1).ok()??;
+    if data_len <= 0 {
+        return None;
+    }
+    if data_len <= BREAKDOWN_INLINE_LIMIT {
+        let mut slice = row.get_ref(2).ok()?.as_blob().ok()?;
+        while !slice.is_empty() {
+            let (field_id, wire_type, _, mut model_bytes) = decode_proto_field(&mut slice)?;
+            if field_id != 1 || wire_type != 2 {
+                continue;
+            }
+            while !model_bytes.is_empty() {
+                let (inner_id, inner_wire, _, start_bytes) = decode_proto_field(&mut model_bytes)?;
+                if inner_id == 9 && inner_wire == 2 {
+                    return decode_chat_start_metadata(start_bytes);
+                }
+            }
+            return None;
+        }
+        return None;
+    }
+    drop(rows);
+    drop(statement);
+    let blob = connection
+        .blob_open(DatabaseName::Main, "gen_metadata", "data", rowid, true)
+        .ok()?;
+    let mut remaining_fields = BLOB_HEADER_LIMIT;
+    let (f1_start, f1_len) = find_blob_field(&blob, 0, blob.len(), 1, &mut remaining_fields)?;
+    let f1_end = f1_start.checked_add(f1_len)?;
+    let (f9_start, f9_len) = find_blob_field(&blob, f1_start, f1_end, 9, &mut remaining_fields)?;
+    if f9_len > CHAT_START_LIMIT {
+        return None;
+    }
+    let mut f9_buf = vec![0u8; f9_len];
+    blob.read_at_exact(&mut f9_buf, f9_start).ok()?;
+    decode_chat_start_metadata(&f9_buf)
+}
+
+/// Matches `SQLITE_BUSY` and `SQLITE_LOCKED`.
 pub(crate) fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
     matches!(
         error.sqlite_error_code(),
@@ -141,18 +310,17 @@ pub(crate) fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
-/// Streams planner rows and checkpoints in `idx` order into a caller accumulator.
+/// Streams [`Step`] rows in `idx` order and optionally reads [`ContextBreakdown`].
 ///
-/// The initial read uses immutable mode only when no WAL file exists. When a non-busy read
-/// fails against a zero-byte WAL snapshot, retries immutably only after confirming the WAL
-/// still reads empty, calling `init` fresh so retries never leak partial state. Returns
-/// `Ok(None)` when both database and WAL files are absent.
+/// Uses `?immutable=1` initially only when no `-wal` file exists, and retries immutably after
+/// a non-busy error only when an initially empty `-wal` still reads empty.
 pub(crate) fn fold_session_steps<T>(
     path: &Path,
     wal_path: &Path,
+    read_breakdown: bool,
     init: impl Fn(i64) -> T,
     mut fold: impl FnMut(&mut T, Step),
-) -> Result<Option<T>> {
+) -> Result<Option<(T, Option<ContextBreakdown>)>> {
     let db_metadata = inspect_file(path)?;
     let wal_metadata = inspect_file(wal_path)?;
     if db_metadata.is_none() && wal_metadata.is_none() {
@@ -170,7 +338,9 @@ pub(crate) fn fold_session_steps<T>(
         .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
 
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let read = |immutable: bool, fold: &mut dyn FnMut(&mut T, Step)| -> Result<T> {
+    let read = |immutable: bool,
+                fold: &mut dyn FnMut(&mut T, Step)|
+     -> Result<(T, Option<ContextBreakdown>)> {
         let connection = if immutable {
             let uri = build_immutable_sqlite_uri(path)
                 .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
@@ -179,49 +349,46 @@ pub(crate) fn fold_session_steps<T>(
             Connection::open_with_flags(path, flags)?
         };
         connection.busy_timeout(Duration::ZERO)?;
-        // Memory-map up to 1 GiB to avoid per-page pread syscalls. SQLite clamps the
-        // value on unsupported systems and never fails here, but stay tolerant anyway.
         connection
             .query_row("PRAGMA mmap_size = 1073741824", [], |_| Ok(()))
             .ok();
-        // Select step_type 15 planners with status 3 or 8 and step_type 23 checkpoints.
-        // CASE limits decoded metadata to 1 MiB without dropping NULL or oversized planner rows.
-        // Keep these rows so completed turns still clear the latest-miss marker.
-        // UNION ALL uses index merge order instead of a temporary B-tree sort.
-        let mut statement = connection.prepare(
-            "SELECT idx, step_type, status, CASE WHEN length(metadata) <= 1048576 THEN metadata END FROM steps WHERE step_type = 15 AND status IN (3, 8) UNION ALL SELECT idx, step_type, status, NULL FROM steps WHERE step_type = 23 ORDER BY idx",
-        )?;
-        let mut rows = statement.query([])?;
         let mut accumulator = init(modified_ms);
-        while let Some(row) = rows.next()? {
-            let planner = row.get::<_, i64>(1)? == 15;
-            let step = Step {
-                planner,
-                status: if planner { row.get(2)? } else { 0 },
-                metadata: if planner {
-                    row.get_ref(3)?
-                        .as_blob()
-                        .ok()
-                        .and_then(decode_step_metadata)
-                } else {
-                    None
-                },
-            };
-            fold(&mut accumulator, step);
+        {
+            let mut statement = connection.prepare(
+                "SELECT idx, step_type, status, CASE WHEN length(metadata) <= 1048576 THEN metadata END FROM steps WHERE step_type = 15 AND status IN (3, 8) UNION ALL SELECT idx, step_type, status, NULL FROM steps WHERE step_type = 23 ORDER BY idx",
+            )?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let planner = row.get::<_, i64>(1)? == 15;
+                let step = Step {
+                    planner,
+                    status: if planner { row.get(2)? } else { 0 },
+                    metadata: if planner {
+                        row.get_ref(3)?
+                            .as_blob()
+                            .ok()
+                            .and_then(decode_step_metadata)
+                    } else {
+                        None
+                    },
+                };
+                fold(&mut accumulator, step);
+            }
         }
-        Ok(accumulator)
+        let breakdown = read_breakdown
+            .then(|| read_context_breakdown(&connection))
+            .flatten();
+        Ok((accumulator, breakdown))
     };
 
     let result = read(wal_metadata.is_none(), &mut fold);
-    let accumulator = match result {
+    let output = match result {
         Err(error)
             if wal_metadata
                 .as_ref()
                 .is_some_and(|metadata| metadata.len() == 0)
                 && !is_sqlite_busy(&error) =>
         {
-            // An immutable retry must not hide a WAL that became nonempty or unreadable.
-            // The initial inspect_file snapshot requires metadata.is_file() before this .db-wal File::open.
             let mut wal = fs::File::open(wal_path)
                 .map_err(|_| rusqlite::Error::InvalidPath(wal_path.to_path_buf()))?;
             let mut byte = [0];
@@ -232,5 +399,5 @@ pub(crate) fn fold_session_steps<T>(
         }
         result => result?,
     };
-    Ok(Some(accumulator))
+    Ok(Some(output))
 }

@@ -1,14 +1,10 @@
-//! Test-only stub binary (stdlib only) with two roles:
-//! 1. Target statusline stub capturing `stdin`, `COLUMNS`, and forwarded arguments, optionally
-//!    spawning a detached helper that keeps `stdout` open after exit.
-//! 2. Mock `gh`/`glab` CLI when `STUB_CLI_RECORD_DIR` is set and `argv[0]` stem is `gh` or `glab`.
+//! Test stub binary for target capture and mock `gh`/`glab` CLI responses.
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::exit;
 
-/// Starts a detached helper with inherited `stdout` and null `stdin`/`stderr`.
 fn spawn_detached_stdout_child(flag: &str) {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -53,7 +49,6 @@ fn cli_mock(args: &[OsString], label: &str) -> ! {
     if sleep_ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
     }
-    // `STUB_CLI_AUTH_EXIT` applies only to `auth` subcommands. `STUB_CLI_EXIT` applies to lookups.
     let is_auth = args.get(1).is_some_and(|arg| arg == "auth");
     let key = if is_auth {
         "STUB_CLI_AUTH_EXIT"
@@ -77,14 +72,11 @@ fn cli_mock(args: &[OsString], label: &str) -> ! {
 
 fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
-    // Detached child modes select on `argv[1]` instead of environment variables.
     match args.get(1).and_then(|a| a.to_str()) {
-        // Hold inherited `stdout` open for 2 s before exiting.
         Some("--hold-child") => {
             std::thread::sleep(std::time::Duration::from_secs(2));
             exit(0);
         }
-        // Write one byte every 25 ms for 400 ms before exiting.
         Some("--trickle-child") => {
             for _ in 0..16 {
                 let _ = std::io::stdout().write_all(b"x");

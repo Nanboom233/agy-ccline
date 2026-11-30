@@ -1,22 +1,16 @@
-//! Computes session metrics from SQLite planner and checkpoint rows.
-//!
-//! Folds streamed rows into token usage, cache misses and rebuilds, API duration, and
-//! turn timing without database writes.
+//! Session token, cache, API duration, and turn timing calculations.
 use crate::db::Step;
 use std::collections::VecDeque;
 
-/// Timing for the latest valid planner turn, either open or completed.
 pub(crate) struct TurnMetrics {
     pub(crate) ttft_ms: u64,
     pub(crate) tps: Option<f64>,
-    /// Completed turn `(duration_ms, output_tokens, ended_at_ms)`.
+    /// `(duration_ms, output_tokens, ended_at_ms)`.
     pub(crate) completed: Option<(u64, u64, i64)>,
 }
 
-/// Session totals from completed planner rows and timing for the latest valid planner turn.
 #[derive(Default)]
 pub(crate) struct SessionMetrics {
-    /// Count of token-bearing completed planner rows.
     pub(crate) requests: u64,
     pub(crate) uncached_input: u64,
     pub(crate) cached_input: u64,
@@ -25,24 +19,20 @@ pub(crate) struct SessionMetrics {
     /// `(miss_unix_sec, lost_prefix_tokens, caused_by_latest_completed)`.
     pub(crate) last_miss: Option<(i64, u64, bool)>,
     pub(crate) turn: Option<TurnMetrics>,
-    /// Sum of created-to-finished milliseconds across completed planner rows, before token filtering.
+    /// Total created-to-finished milliseconds across completed planner rows before token filtering.
     pub(crate) total_api_duration_ms: u64,
-    /// Count of checkpoint-triggered cache rebuilds.
     pub(crate) expected_rebuilds: u64,
 }
 
-/// Streaming fold state for one session database scan.
 pub(crate) struct MetricsAccumulator {
     metrics: SessionMetrics,
-    /// Latest database or WAL modification time in Unix milliseconds for speed freshness checks.
     modified_ms: i64,
     now_ms: i64,
-    /// Previous turn `(total_input_including_cached, cached_input)`.
+    /// `(total_input, cached_input)`.
     previous_turn: Option<(u64, u64)>,
     exact_tps: Option<f64>,
-    /// Recent measured turns `(output_tokens, stream_ms)`, oldest first.
+    /// `(output_tokens, stream_ms)`, oldest first.
     measured: VecDeque<(u64, u64)>,
-    /// Set by a checkpoint row and cleared by the next token-bearing completed planner row.
     pending_rebuild: bool,
 }
 
@@ -63,8 +53,6 @@ impl MetricsAccumulator {
         let now_ms = self.now_ms;
         let metrics = &mut self.metrics;
         if !step.planner {
-            // A checkpoint resets the prefix comparison so compaction cannot count as a cache miss.
-            // The next completed planner row must rebuild the cache after compaction.
             self.previous_turn = None;
             self.pending_rebuild = true;
             return;
@@ -75,8 +63,6 @@ impl MetricsAccumulator {
         let Some(metadata) = step.metadata else {
             return;
         };
-        // Accumulate API duration for completed rows with ordered timestamps before token filtering.
-        // Rows the token filter rejects still consumed API time.
         if step.status == 3 {
             if let (Some(created), Some(finished)) =
                 (metadata.timestamps_ms[0], metadata.timestamps_ms[2])
@@ -88,15 +74,10 @@ impl MetricsAccumulator {
                 }
             }
         }
-        // Reject rows with any usage counter above 10_000_000 tokens.
         if metadata.usage.into_iter().any(|tokens| tokens > 10_000_000) {
             return;
         }
         let [created, viewable, finished] = metadata.timestamps_ms;
-        // Status 8 shows TTFT and weighted speed from up to three measured turns that ended within 10 minutes.
-        // The estimate divides total output tokens by total stream seconds.
-        // Without a measured turn, omit speed.
-        // The estimate needs a source write within 300 seconds.
         if step.status == 8 {
             metrics.turn = match (created, viewable) {
                 (Some(created), Some(viewable)) if created <= viewable => {
@@ -133,8 +114,6 @@ impl MetricsAccumulator {
             return;
         }
         metrics.total_output = metrics.total_output.saturating_add(output_tokens);
-        // With valid timestamps, status 3 uses exact speed for streams of at least 100 ms.
-        // Shorter streams keep prior exact speed. Zero output clears speed.
         if let (Some(created), Some(viewable), Some(finished)) = (created, viewable, finished) {
             if created <= viewable && viewable < finished {
                 let stream_ms = finished.abs_diff(viewable);
@@ -170,9 +149,6 @@ impl MetricsAccumulator {
         let (previous_total, previous_cached) = self.previous_turn.unwrap_or_default();
         let expected_prefix = previous_total.min(total_tokens);
         let lost_tokens = expected_prefix.saturating_sub(cached_tokens);
-        // Require at least 64,000 lost prefix tokens so small prefix churn does not count as a miss.
-        // Require prior cached tokens and current total * 2 >= previous total.
-        // Require cached tokens * 2 < expected prefix.
         if previous_cached > 0
             && total_tokens.saturating_mul(2) >= previous_total
             && cached_tokens.saturating_mul(2) < expected_prefix
