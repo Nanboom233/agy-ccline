@@ -5,9 +5,7 @@ Select the rules for the project's actual build system and runtime.
 ## Pre-Development Checklist
 
 - Read [Dependencies](dependencies.md) for dependency and environment changes.
-- Read [Runtime Artifacts](runtime-artifacts.md) for generated files, runtime outputs, and diagnostic retention.
-- For Gradle-managed JVM projects, read [Gradle](gradle.md).
-- For Bun projects, read [Bun](bun.md).
+- Read [Runtime Artifacts](runtime-artifacts.md) for generated files, runtime outputs, and executable replacement.
 
 ## Quality Check
 

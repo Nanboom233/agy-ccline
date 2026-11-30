@@ -1,19 +1,15 @@
 # Language Rules
 
-Select the guideline for each language that the task changes.
+Select the guideline for the Rust code in this repository.
 
 ## Pre-Development Checklist
 
-- [Python](python.md): typing, function boundaries, imports, and diagnostics.
-- [Java](java.md): contracts, method boundaries, nullability, and framework constraints.
-- [TypeScript](typescript.md): types, imports, names, and exports.
-- [Go](go.md): formatting and project checks.
+- [Rust](rust.md): module layout, dependencies, SQLite and runtime state rules, comments, and verification commands.
 
-For React code, also read [React](../ui/react.md).
-For build scripts, also read the applicable [Build Rules](../build/index.md).
+For build, dependency, and executable replacement rules, also read [Build Rules](../build/index.md).
 
 ## Quality Check
 
-Check the changed code against its language guideline.
+Check the changed Rust code and tests against [Rust](rust.md).
 Preserve the conditions and exceptions stated in that guideline.
-Use the existing project commands for the affected language.
+Run the applicable Cargo checks before a commit.
