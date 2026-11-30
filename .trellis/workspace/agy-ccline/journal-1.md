@@ -72,3 +72,26 @@ Deliver modular SQLite metrics and a generic Claude Code statusline wrapper with
 ### Status
 
 [OK] **Completed**
+
+
+## Session 3: Real context breakdown, flexible CLI parsing, and Rustdoc spec alignment
+<!-- trellis-session: v=2 fp=dabc4995feab106c -->
+
+**Date**: 2026-12-01
+**Task**: Real context breakdown, flexible CLI parsing, and Rustdoc spec alignment
+**Branch**: `main`
+
+### Summary
+
+Gated ccline bridge writes on existing CCLINE_HOME or ~/.claude/ccline, decoded real gen_metadata context breakdowns via inline fetch and read-only SQLite blob_open scanning, emitted cumulative session tokens in output_style.name, adopted standard agy-ccline [--] <target> [args...] CLI parsing, aligned Rustdoc comments and Trellis Rust specs with official rustdoc guidelines, added Chinese README and MIT license, and verified live against ccline, third-party Claude Code statuslines, and agy-hud.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `6415c3c` | feat(statusline): add real context breakdown and flexible CLI parsing |
+| `caa3b81` | docs(repo): align Trellis Rust specs and add README and MIT license |
+
+### Status
+
+[OK] **Completed**
