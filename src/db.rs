@@ -27,11 +27,23 @@ pub(crate) struct StepMetadata {
     pub(crate) usage: [u64; 5],
 }
 
+/// Classifies SQLite step rows for metrics.
+#[derive(Clone, Copy)]
+pub(crate) enum StepKind {
+    /// Completed planner step.
+    Done,
+    /// Running planner step.
+    Running,
+    /// Planner step with a cleared, canceled, or error status.
+    Partial,
+    /// Checkpoint step.
+    Checkpoint,
+}
+
+/// Decoded SQLite step row.
 pub(crate) struct Step {
-    /// `true` for planner rows; `false` for checkpoints.
-    pub(crate) planner: bool,
-    /// Planner status (`3` completed, `8` in progress); `0` for checkpoints.
-    pub(crate) status: i64,
+    pub(crate) kind: StepKind,
+    /// `None` when the metadata blob is absent, exceeds 1 MiB, or fails to decode.
     pub(crate) metadata: Option<StepMetadata>,
 }
 
@@ -105,39 +117,79 @@ fn decode_proto_field<'a>(cursor: &mut &'a [u8]) -> Option<(u64, u8, u64, &'a [u
     Some((key >> 3, wire_type, number, bytes))
 }
 
+fn decode_timestamp(mut bytes: &[u8]) -> Option<i64> {
+    let mut seconds = 0;
+    let mut nanos = 0;
+    while !bytes.is_empty() {
+        let (id, wire, value, _) = decode_proto_field(&mut bytes)?;
+        match (id, wire) {
+            (1, 0) => seconds = value,
+            (2, 0) => nanos = value,
+            _ => {}
+        }
+    }
+    i64::try_from(seconds)
+        .ok()?
+        .checked_mul(1000)?
+        .checked_add(i64::try_from(nanos).ok()? / 1_000_000)
+}
+
+/// Decodes usage tags `2`, `3`, `5`, `9`, and `10` into `[input, output, cached, thinking, response]`.
+fn decode_usage(mut bytes: &[u8], usage: &mut [u64; 5]) -> Option<()> {
+    while !bytes.is_empty() {
+        let (id, wire, value, _) = decode_proto_field(&mut bytes)?;
+        let slot = match (id, wire) {
+            (2, 0) => 0,
+            (3, 0) => 1,
+            (5, 0) => 2,
+            (9, 0) => 3,
+            (10, 0) => 4,
+            _ => continue,
+        };
+        if value > 0 {
+            usage[slot] = value;
+        }
+    }
+    Some(())
+}
+
 /// Decodes `CortexStepMetadata` timestamps and token usage.
 ///
 /// Wire tags: timestamps `1`, `6`, `7` (`1` seconds, `2` nanoseconds);
-/// usage `9` (`2` input, `3` output, `5` cached, `9` thinking, `10` response).
+/// usage `f9` or fallback `f28.f2` (`2` input, `3` output, `5` cached, `9` thinking, `10` response).
 fn decode_step_metadata(mut blob: &[u8]) -> Option<StepMetadata> {
     let mut metadata = StepMetadata::default();
+    let mut fallback_usage = [0; 5];
     while !blob.is_empty() {
-        let (field_id, wire_type, _, mut bytes) = decode_proto_field(&mut blob)?;
-        if wire_type != 2 || ![1, 6, 7, 9].contains(&field_id) {
-            continue;
-        }
-        let mut values = [0; 11];
-        while !bytes.is_empty() {
-            let (field_id, wire_type, value, _) = decode_proto_field(&mut bytes)?;
-            if wire_type == 0 {
-                if let Some(slot) = values.get_mut(field_id as usize) {
-                    *slot = value;
+        let (field_id, wire_type, _, bytes) = decode_proto_field(&mut blob)?;
+        match (field_id, wire_type) {
+            (1, 2) | (6, 2) | (7, 2) => {
+                let index = match field_id {
+                    1 => 0,
+                    6 => 1,
+                    _ => 2,
+                };
+                if let Some(timestamp) = decode_timestamp(bytes) {
+                    metadata.timestamps_ms[index] = Some(timestamp);
                 }
             }
+            (9, 2) => {
+                decode_usage(bytes, &mut metadata.usage)?;
+            }
+            (28, 2) => {
+                let mut container = bytes;
+                while !container.is_empty() {
+                    let (nested_id, nested_wire, _, nested) = decode_proto_field(&mut container)?;
+                    if (nested_id, nested_wire) == (2, 2) {
+                        decode_usage(nested, &mut fallback_usage)?;
+                    }
+                }
+            }
+            _ => {}
         }
-        if field_id == 9 {
-            metadata.usage = [values[2], values[3], values[5], values[9], values[10]];
-        } else {
-            let timestamp = i64::try_from(values[1])
-                .ok()?
-                .checked_mul(1000)?
-                .checked_add(i64::try_from(values[2]).ok()? / 1_000_000)?;
-            let index = match field_id {
-                1 => 0,
-                id => id as usize - 5,
-            };
-            metadata.timestamps_ms[index] = Some(timestamp);
-        }
+    }
+    if metadata.usage == [0; 5] {
+        metadata.usage = fallback_usage;
     }
     Some(metadata)
 }
@@ -355,22 +407,26 @@ pub(crate) fn fold_session_steps<T>(
         let mut accumulator = init(modified_ms);
         {
             let mut statement = connection.prepare(
-                "SELECT idx, step_type, status, CASE WHEN length(metadata) <= 1048576 THEN metadata END FROM steps WHERE step_type = 15 AND status IN (3, 8) UNION ALL SELECT idx, step_type, status, NULL FROM steps WHERE step_type = 23 ORDER BY idx",
+                "SELECT step_type, status, CASE WHEN length(metadata) <= 1048576 THEN metadata END FROM steps WHERE (step_type = 15 AND status IN (3, 5, 6, 7, 8)) OR step_type = 23 ORDER BY idx",
             )?;
             let mut rows = statement.query([])?;
             while let Some(row) = rows.next()? {
-                let planner = row.get::<_, i64>(1)? == 15;
+                let step_type = row.get::<_, i64>(0)?;
+                let status = row.get::<_, i64>(1)?;
+                let kind = match (step_type, status) {
+                    (15, 3) => StepKind::Done,
+                    (15, 8) => StepKind::Running,
+                    (15, _) => StepKind::Partial,
+                    (23, _) => StepKind::Checkpoint,
+                    _ => continue,
+                };
                 let step = Step {
-                    planner,
-                    status: if planner { row.get(2)? } else { 0 },
-                    metadata: if planner {
-                        row.get_ref(3)?
-                            .as_blob()
-                            .ok()
-                            .and_then(decode_step_metadata)
-                    } else {
-                        None
-                    },
+                    kind,
+                    metadata: row
+                        .get_ref(2)?
+                        .as_blob()
+                        .ok()
+                        .and_then(decode_step_metadata),
                 };
                 fold(&mut accumulator, step);
             }

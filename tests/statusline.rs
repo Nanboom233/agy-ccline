@@ -287,9 +287,7 @@ fn encode_timestamps(timestamps: &[(u8, i64)]) -> Vec<u8> {
     result
 }
 
-fn encode_step(finished: i64, input: u64, cached: u64, output: u64, fallback: bool) -> Vec<u8> {
-    let mut result =
-        encode_timestamps(&[(1, finished - 3250), (6, finished - 2000), (7, finished)]);
+fn encode_usage(input: u64, cached: u64, output: u64, fallback: bool) -> Vec<u8> {
     let mut usage = Vec::new();
     proto_varint(&mut usage, 2, input);
     proto_varint(&mut usage, 5, cached);
@@ -299,8 +297,26 @@ fn encode_step(finished: i64, input: u64, cached: u64, output: u64, fallback: bo
     } else {
         proto_varint(&mut usage, 3, output);
     }
-    proto_bytes(&mut result, 9, &usage);
+    usage
+}
+
+fn encode_step(finished: i64, input: u64, cached: u64, output: u64, fallback: bool) -> Vec<u8> {
+    let mut result =
+        encode_timestamps(&[(1, finished - 3250), (6, finished - 2000), (7, finished)]);
+    proto_bytes(
+        &mut result,
+        9,
+        &encode_usage(input, cached, output, fallback),
+    );
     result
+}
+
+fn insert_step(conn: &Connection, index: i64, step_type: i64, status: i64, metadata: &[u8]) {
+    conn.execute(
+        "INSERT INTO steps VALUES (?1, ?2, ?3, ?4)",
+        params![index, step_type, status, metadata],
+    )
+    .unwrap();
 }
 
 fn add_step(
@@ -313,11 +329,7 @@ fn add_step(
     fallback: bool,
 ) {
     let blob = encode_step(finished, input, cached, output, fallback);
-    conn.execute(
-        "INSERT INTO steps VALUES (?1, 15, 3, ?2)",
-        params![index, blob],
-    )
-    .unwrap();
+    insert_step(conn, index, 15, 3, &blob);
 }
 
 fn write_git_repo(root: &Path, branch: &str, oid: &str, origin_url: Option<&str>) {
@@ -1042,6 +1054,134 @@ fn checkpoint_counts_one_rebuild_and_api_duration_survives_token_filter() {
     assert_eq!(captured["prompt_cache"]["expected_rebuilds"], 1);
     assert_eq!(captured["prompt_cache"]["requests"], 2);
     assert_eq!(captured["cost"]["total_api_duration_ms"], 3250 * 3);
+}
+
+#[test]
+fn partial_and_output_only_rows_count_session_usage_without_cache_state() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(true);
+    for (index, status, input, cached, output) in [
+        (1, 3, 0, 0, 400),
+        (2, 5, 1_000, 9_000, 100),
+        (3, 6, 2_000, 0, 200),
+        (4, 7, 3_000, 500, 300),
+    ] {
+        insert_step(
+            &conn,
+            index,
+            15,
+            status,
+            &encode_step(fixture.now_ms - 1000, input, cached, output, false),
+        );
+    }
+    drop(conn);
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert_eq!(captured["output_style"]["name"], "7k used");
+    assert!(captured["prompt_cache"].is_null());
+    assert_eq!(captured["cost"]["total_api_duration_ms"], 3250);
+    let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(bridge["turn"]["output_tokens"], 400);
+
+    let fixture = Fixture::new();
+    let conn = fixture.database(true);
+    add_step(
+        &conn,
+        1,
+        fixture.now_ms - 4_000,
+        10_000,
+        1_190_000,
+        100,
+        false,
+    );
+    add_step(&conn, 2, fixture.now_ms - 1_000, 1_500_000, 0, 100, false);
+    insert_step(
+        &conn,
+        3,
+        15,
+        3,
+        &encode_step(fixture.now_ms - 500, 0, 0, 400, false),
+    );
+    insert_step(
+        &conn,
+        4,
+        15,
+        5,
+        &encode_step(fixture.now_ms - 400, 100, 100, 100, false),
+    );
+    drop(conn);
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    let cache = &captured["prompt_cache"];
+    assert_eq!(cache["requests"], 2);
+    assert_eq!(cache["misses"], 1);
+    assert_eq!(captured["cost"]["total_api_duration_ms"], 3250 * 3);
+    let cause = cache["last_miss_cause"]["causes"][0].as_str().unwrap();
+    assert!(cause.contains("just missed 1.2M"), "{cause}");
+}
+
+#[test]
+fn checkpoint_usage_reads_top_level_fallback_and_deduplicates() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(true);
+    let checkpoint_metadata = |top: Option<&[u8]>, fallback: Option<&[u8]>| {
+        let mut metadata = Vec::new();
+        if let Some(usage) = top {
+            proto_bytes(&mut metadata, 9, usage);
+        }
+        if let Some(usage) = fallback {
+            let mut container = Vec::new();
+            proto_bytes(&mut container, 2, usage);
+            proto_bytes(&mut metadata, 28, &container);
+        }
+        metadata
+    };
+    let top_usage = encode_usage(100, 1_000, 10, false);
+    let fallback_usage = encode_usage(200, 2_000, 20, false);
+    let preferred_usage = encode_usage(300, 3_000, 30, false);
+    let duplicate_usage = encode_usage(999, 9_999, 99, false);
+    insert_step(
+        &conn,
+        1,
+        23,
+        3,
+        &checkpoint_metadata(Some(&top_usage), None),
+    );
+    insert_step(
+        &conn,
+        2,
+        23,
+        5,
+        &checkpoint_metadata(None, Some(&fallback_usage)),
+    );
+    insert_step(
+        &conn,
+        3,
+        23,
+        3,
+        &checkpoint_metadata(Some(&preferred_usage), Some(&duplicate_usage)),
+    );
+    drop(conn);
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert_eq!(captured["output_style"]["name"], "660 used");
+    assert!(captured["prompt_cache"].is_null());
+}
+
+#[test]
+fn overflowing_timestamp_keeps_usage_but_skips_api_duration() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(true);
+    let mut timestamp = Vec::new();
+    proto_varint(&mut timestamp, 1, 1 << 60);
+    let mut overflow = Vec::new();
+    for field in [1, 6, 7] {
+        proto_bytes(&mut overflow, field, &timestamp);
+    }
+    proto_bytes(&mut overflow, 9, &encode_usage(1_000, 9_000, 100, false));
+    insert_step(&conn, 1, 15, 3, &overflow);
+    drop(conn);
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert_eq!(captured["output_style"]["name"], "1.1k used");
+    assert_eq!(captured["prompt_cache"]["requests"], 1);
+    assert!(captured["cost"].get("total_api_duration_ms").is_none());
 }
 
 #[test]

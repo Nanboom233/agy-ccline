@@ -500,8 +500,8 @@ fn main() {
         }
         let session_used = session_metrics
             .as_ref()
-            .filter(|metrics| metrics.requests > 0)
-            .map(|metrics| metrics.uncached_input.saturating_add(metrics.total_output))
+            .map(|metrics| metrics.session_used)
+            .filter(|&used| used > 0)
             .or_else(|| input_context.map(|[_, _, fallback]| fallback))
             .unwrap_or(0);
         if object.get("output_style").is_none_or(Value::is_null) && session_used > 0 {
