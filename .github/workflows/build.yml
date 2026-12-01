@@ -135,9 +135,9 @@ jobs:
         run: |
           assets=(dist/agy-ccline-*)
           if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            gh release delete "$TAG" --cleanup-tag --yes 2>/dev/null || true
-            gh release create "$TAG" "${assets[@]}" --target "$SOURCE_SHA" --title "agy-ccline $TAG" --generate-notes
+            gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
+            gh release create "$TAG" "${assets[@]}" -R "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "agy-ccline $TAG" --generate-notes
           elif [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            gh release delete "$TAG" --yes 2>/dev/null || true
-            gh release create "$TAG" "${assets[@]}" --verify-tag --title "agy-ccline $TAG" --generate-notes
+            gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
+            gh release create "$TAG" "${assets[@]}" -R "$GITHUB_REPOSITORY" --verify-tag --title "agy-ccline $TAG" --generate-notes
           fi
