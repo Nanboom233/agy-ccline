@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/languages/rust.md", "reason": "Rust crate layout, SQLite rules, rustdoc rules, and verification commands"}
+{"file": ".trellis/spec/engineering/architecture.md", "reason": "Single-owner boundaries and anti-redundancy rules"}
+{"file": ".trellis/spec/engineering/data-contracts.md", "reason": "External protobuf/SQLite boundary decoding rules"}
+{"file": ".trellis/spec/engineering/testing.md", "reason": "Cohesive isolated testing rules without bloat"}
+{"file": ".trellis/spec/guides/writing.md", "reason": "Strict STE writing rules for comments and docs"}
+{"file": ".trellis/tasks/12-01-codex-session-tokens/research/codex-token-definition.md", "reason": "Verified OpenAI Codex blended_total and lifetime accumulation contract"}
+{"file": ".trellis/tasks/12-01-codex-session-tokens/research/real-db-token-audit.md", "reason": "Empirical 818-database audit of agy usage tags and checkpoint f28.f2"}
