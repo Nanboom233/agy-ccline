@@ -118,3 +118,25 @@ Audited 818 local agy session DBs against OpenAI Codex blended_total semantics; 
 ### Status
 
 [OK] **Completed**
+
+
+## Session 5: Add Lean GitHub Build and Release Workflow
+<!-- trellis-session: v=2 fp=ecd9bae2c181828a -->
+
+**Date**: 2026-12-01
+**Task**: Add Lean GitHub Build and Release Workflow
+**Branch**: `main`
+
+### Summary
+
+Added lean 143-line .github/workflows/build.yml following Nanboom233/Sub2API-Plugins conventions across five targets (linux-amd64/arm64 musl, darwin-amd64/arm64, windows-amd64 MSVC) with pull_request, v* tag push, and workflow_dispatch triggers, flat unarchived uploads (actions/upload-artifact@v7.0.2 archive: false), and signed-tag-preserving gh release publishing.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `83a5791` | ci(release): add multi-platform GitHub Build and Release workflow |
+
+### Status
+
+[OK] **Completed**
