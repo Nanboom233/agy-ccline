@@ -1,0 +1,143 @@
+name: Build and Release
+run-name: ${{ inputs.tag || github.event.pull_request.title || github.ref_name }}
+
+on:
+  pull_request:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag: { description: Release version tag (defaults to v<Cargo.toml version>), type: string, default: '' }
+      linux_amd64: { description: Build the Linux x86_64 musl executable, type: boolean, default: true }
+      linux_arm64: { description: Build the Linux ARM64 musl executable, type: boolean, default: true }
+      darwin_amd64: { description: Build the macOS x86_64 executable, type: boolean, default: true }
+      darwin_arm64: { description: Build the macOS ARM64 executable, type: boolean, default: true }
+      windows_amd64: { description: Build the Windows x86_64 executable, type: boolean, default: true }
+      release: { description: Publish a GitHub Release, type: boolean, default: false }
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.prepare.outputs.tag }}
+      source_sha: ${{ steps.prepare.outputs.source_sha }}
+      should_release: ${{ steps.prepare.outputs.should_release }}
+      matrix: ${{ steps.prepare.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare
+        id: prepare
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RELEASE: ${{ inputs.release }}
+          LINUX_AMD64: ${{ github.event_name != 'workflow_dispatch' || inputs.linux_amd64 }}
+          LINUX_ARM64: ${{ github.event_name != 'workflow_dispatch' || inputs.linux_arm64 }}
+          DARWIN_AMD64: ${{ github.event_name != 'workflow_dispatch' || inputs.darwin_amd64 }}
+          DARWIN_ARM64: ${{ github.event_name != 'workflow_dispatch' || inputs.darwin_arm64 }}
+          WINDOWS_AMD64: ${{ github.event_name != 'workflow_dispatch' || inputs.windows_amd64 }}
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          tag="v$version"
+          should_release=false
+          case "$GITHUB_EVENT_NAME" in
+            push) tag="$GITHUB_REF_NAME"; should_release=true ;;
+            workflow_dispatch) tag="${INPUT_TAG:-$tag}"; should_release="$INPUT_RELEASE" ;;
+          esac
+          platforms=(
+            "LINUX_AMD64|linux-amd64|x86_64-unknown-linux-musl|ubuntu-latest||true|true"
+            "LINUX_ARM64|linux-arm64|aarch64-unknown-linux-musl|ubuntu-24.04-arm||true|true"
+            "DARWIN_AMD64|darwin-amd64|x86_64-apple-darwin|macos-15||false|false"
+            "DARWIN_ARM64|darwin-arm64|aarch64-apple-darwin|macos-15||false|true"
+            "WINDOWS_AMD64|windows-amd64|x86_64-pc-windows-msvc|windows-latest|.exe|false|true"
+          )
+          entries=()
+          for row in "${platforms[@]}"; do
+            IFS='|' read -r input platform target runner ext musl native_test <<< "$row"
+            [[ "${!input}" == true ]] || continue
+            entries+=("{\"platform\":\"$platform\",\"target\":\"$target\",\"runner\":\"$runner\",\"ext\":\"$ext\",\"musl\":$musl,\"native_test\":$native_test}")
+          done
+          ((${#entries[@]})) || { echo "No build platforms selected." >&2; exit 1; }
+          source_sha=$(git rev-parse HEAD)
+          printf -v matrix '%s,' "${entries[@]}"
+          printf 'tag=%s\nsource_sha=%s\nshould_release=%s\nmatrix=[%s]\n' "$tag" "$source_sha" "$should_release" "${matrix%,}" >> "$GITHUB_OUTPUT"
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+      - name: Test and build
+        id: build
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          EXT: ${{ matrix.ext }}
+          MUSL: ${{ matrix.musl }}
+          NATIVE_TEST: ${{ matrix.native_test }}
+        run: |
+          if [[ "$MUSL" == true ]]; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+            export "CC_${TARGET//-/_}=musl-gcc"
+          fi
+          rustup target add "$TARGET"
+          if [[ "$NATIVE_TEST" == true ]]; then
+            env -u CCLINE_TEST_BIN cargo test --test statusline
+          fi
+          cargo build --release --locked --target "$TARGET"
+          asset="dist/agy-ccline-${TAG}-${PLATFORM}${EXT}"
+          mkdir -p dist && cp "target/$TARGET/release/agy-ccline$EXT" "$asset"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          path: ${{ steps.build.outputs.asset }}
+          archive: false
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build]
+    if: ${{ needs.prepare.outputs.should_release == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish Release
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=(dist/agy-ccline-*)
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            gh release delete "$TAG" --cleanup-tag --yes 2>/dev/null || true
+            gh release create "$TAG" "${assets[@]}" --target "$SOURCE_SHA" --title "agy-ccline $TAG" --generate-notes
+          elif [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            gh release delete "$TAG" --yes 2>/dev/null || true
+            gh release create "$TAG" "${assets[@]}" --verify-tag --title "agy-ccline $TAG" --generate-notes
+          fi
