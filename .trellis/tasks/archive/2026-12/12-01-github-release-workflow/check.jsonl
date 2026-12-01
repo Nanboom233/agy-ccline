@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/languages/rust.md", "reason": "Rust crate build targets, SQLite features, and verification commands"}
+{"file": ".trellis/spec/build/dependencies.md", "reason": "Dependency and toolchain consistency rules"}
+{"file": ".trellis/spec/build/runtime-artifacts.md", "reason": "Release executable artifact rules"}
+{"file": ".trellis/spec/guides/writing.md", "reason": "Writing and comment rules"}
+{"file": ".trellis/tasks/12-01-github-release-workflow/research/sub2api-plugins-workflow.md", "reason": "Verified reference workflow from Nanboom233/Sub2API-Plugins"}
+{"file": ".trellis/tasks/12-01-github-release-workflow/research/github-actions-2026-versions.md", "reason": "Verified December 2026 GitHub Actions versions, archive: false support, and runners"}
