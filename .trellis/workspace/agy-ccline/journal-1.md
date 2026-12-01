@@ -95,3 +95,26 @@ Gated ccline bridge writes on existing CCLINE_HOME or ~/.claude/ccline, decoded 
 ### Status
 
 [OK] **Completed**
+
+
+## Session 4: Codex Session Token Accounting, Redundancy Cleanup, and README Preview
+<!-- trellis-session: v=2 fp=a34ea84292bffec3 -->
+
+**Date**: 2026-12-01
+**Task**: Codex Session Token Accounting, Redundancy Cleanup, and README Preview
+**Branch**: `main`
+
+### Summary
+
+Audited 818 local agy session DBs against OpenAI Codex blended_total semantics; updated session_used to count DONE, CLEARED, CANCELED, ERROR, and CHECKPOINT steps (with f28.f2 fallback dedup); removed six structural redundancies across db, metrics, main, and tests; verified 58/58 tests and deployed locally; added compressed assets/preview.png to README.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `cc64c93` | fix(metrics): match Codex session token accounting and clean redundancy |
+| `5558c19` | docs(readme): add compressed statusline preview and refine headings |
+
+### Status
+
+[OK] **Completed**
