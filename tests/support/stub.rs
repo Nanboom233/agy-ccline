@@ -17,6 +17,26 @@ fn spawn_detached_stdout_child(flag: &str) {
         .spawn();
 }
 
+fn timeout_victim() -> ! {
+    let Ok(exe) = std::env::current_exe() else {
+        exit(1);
+    };
+    let Ok(child) = std::process::Command::new(exe)
+        .arg("--timeout-sleeper")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        exit(2);
+    };
+    if let Some(path) = std::env::var_os("STUB_TIMEOUT_PID_FILE") {
+        let _ = fs::write(path, format!("{}\n{}", std::process::id(), child.id()));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    exit(0);
+}
+
 fn join_lines(items: impl Iterator<Item = String>) -> String {
     let mut out = String::new();
     for item in items {
@@ -26,8 +46,7 @@ fn join_lines(items: impl Iterator<Item = String>) -> String {
     out
 }
 
-fn cli_mock(args: &[OsString], label: &str) -> ! {
-    let record_dir = PathBuf::from(std::env::var_os("STUB_CLI_RECORD_DIR").unwrap());
+fn cli_mock(args: &[OsString], label: &str, record_dir: PathBuf) -> ! {
     fs::create_dir_all(&record_dir).ok();
     let serialized = join_lines(
         args.iter()
@@ -74,7 +93,22 @@ fn main() {
     let args: Vec<OsString> = std::env::args_os().collect();
     match args.get(1).and_then(|a| a.to_str()) {
         Some("--hold-child") => {
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            if let Some(gate) = std::env::var_os("STUB_HOLD_GATE") {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1_500);
+                while !std::path::Path::new(&gate).exists() && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            if let Some(ack) = std::env::var_os("STUB_HOLD_ACK") {
+                let _ = fs::write(ack, b"alive");
+            }
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            exit(0);
+        }
+        Some("--timeout-victim") => timeout_victim(),
+        Some("--timeout-sleeper") => {
+            std::thread::sleep(std::time::Duration::from_secs(30));
             exit(0);
         }
         Some("--trickle-child") => {
@@ -92,26 +126,29 @@ fn main() {
         .and_then(|arg0| std::path::Path::new(arg0).file_stem())
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if std::env::var_os("STUB_CLI_RECORD_DIR").is_some()
-        && matches!(invoked_as.as_str(), "gh" | "glab")
-    {
-        cli_mock(&args, &invoked_as);
+    if let Some(record_dir) = std::env::var_os("STUB_CLI_RECORD_DIR") {
+        if matches!(invoked_as.as_str(), "gh" | "glab") {
+            cli_mock(&args, &invoked_as, PathBuf::from(record_dir));
+        }
     }
     let mut capture: Option<PathBuf> = None;
     let mut env_columns: Option<PathBuf> = None;
     let mut env_worker: Option<PathBuf> = None;
+    let mut env_hook: Option<PathBuf> = None;
     let mut args_out: Option<PathBuf> = None;
     let mut out: Option<String> = None;
     let mut exit_code: i32 = 0;
     let mut hold_stdout = false;
     let mut trickle_stdout = false;
     let mut skip_stdin = false;
+    let mut bulk_stdout = false;
     let mut positional: Vec<OsString> = Vec::new();
     let mut iter = args.iter().skip(1);
     while let Some(arg) = iter.next() {
         match arg.to_str() {
             Some("--capture") => capture = iter.next().map(PathBuf::from),
             Some("--env-columns") => env_columns = iter.next().map(PathBuf::from),
+            Some("--env-hook") => env_hook = iter.next().map(PathBuf::from),
             Some("--env-worker") => env_worker = iter.next().map(PathBuf::from),
             Some("--args") => args_out = iter.next().map(PathBuf::from),
             Some("--out") => out = iter.next().map(|v| v.to_string_lossy().into_owned()),
@@ -124,8 +161,18 @@ fn main() {
             Some("--hold-stdout") => hold_stdout = true,
             Some("--trickle-stdout") => trickle_stdout = true,
             Some("--skip-stdin") => skip_stdin = true,
+            Some("--bulk-stdout") => bulk_stdout = true,
             _ => positional.push(arg.clone()),
         }
+    }
+    if bulk_stdout {
+        let block = vec![b'x'; 4096];
+        let mut stdout = std::io::stdout();
+        for _ in 0..100 {
+            let _ = stdout.write_all(&block);
+        }
+        let _ = stdout.flush();
+        exit(exit_code);
     }
     let mut stdin = Vec::new();
     if !skip_stdin {
@@ -137,6 +184,14 @@ fn main() {
     if let Some(path) = env_columns {
         let columns = std::env::var("COLUMNS").unwrap_or_default();
         let _ = fs::write(path, columns);
+    }
+    if let Some(path) = env_hook {
+        let node_options = std::env::var("NODE_OPTIONS").unwrap_or_default();
+        let payload = std::env::var("AGY_CLAUDE_HOOK_PAYLOAD").unwrap_or_default();
+        let _ = fs::write(
+            path,
+            format!("NODE_OPTIONS={node_options}\nAGY_CLAUDE_HOOK_PAYLOAD={payload}\n"),
+        );
     }
     if let Some(path) = env_worker {
         let value = match std::env::var_os("AGY_CCLINE_PR_WORKER") {

@@ -7,6 +7,8 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use std::fs;
 #[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -106,6 +108,10 @@ impl Fixture {
         command.env("HOME", &self.home);
         command
             .env_remove("CCLINE_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("NODE_OPTIONS")
+            .env_remove("AGY_CLAUDE_HOOK_PAYLOAD")
+            .env_remove("AGY_CCLINE_PR_WORKER")
             .env("TMPDIR", &self.home)
             .env("TMP", &self.home)
             .env("TEMP", &self.home)
@@ -126,12 +132,6 @@ impl Fixture {
             .arg(&stub)
             .arg("--capture")
             .arg(self.capture_path())
-            .arg("--env-columns")
-            .arg(self.columns_path())
-            .arg("--args")
-            .arg(self.args_path())
-            .arg("--env-worker")
-            .arg(self.home.join("worker-env.txt"))
             .args(extra_args)
             .env("PATH", &empty_bin);
         command
@@ -185,9 +185,149 @@ fn run_command(mut command: Command, input: &Value) -> std::process::Output {
     serde_json::to_writer(child.stdin.take().unwrap(), input).unwrap();
     child.wait_with_output().unwrap()
 }
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    if pid <= 1 || pid == std::process::id() {
+        return;
+    }
+    let _ = Command::new("/bin/kill")
+        .args(["-s", "KILL", "--", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(unix)]
+fn collect_descendants(pid: u32, descendants: &mut Vec<u32>) {
+    let Ok(output) = Command::new("/usr/bin/pgrep")
+        .args(["-P", &pid.to_string()])
+        .output()
+    else {
+        return;
+    };
+    for child in String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.parse::<u32>().ok())
+    {
+        if child > 1 && child != std::process::id() && !descendants.contains(&child) {
+            descendants.push(child);
+            collect_descendants(child, descendants);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_tree(pid: u32) {
+    let mut descendants = Vec::new();
+    collect_descendants(pid, &mut descendants);
+    for descendant in descendants.iter().rev() {
+        kill_pid(*descendant);
+    }
+    kill_pid(pid);
+}
+
+#[cfg(unix)]
+fn run_command_timeout(
+    mut command: Command,
+    input: &Value,
+    timeout: Duration,
+) -> std::process::Output {
+    let mut child = command.spawn().unwrap();
+    let mut child_stdin = child.stdin.take().unwrap();
+    let input_bytes = serde_json::to_vec(input).unwrap();
+    let writer = std::thread::spawn(move || {
+        let _ = child_stdin.write_all(&input_bytes);
+    });
+    let mut child_stdout = child.stdout.take().unwrap();
+    let mut child_stderr = child.stderr.take().unwrap();
+    let (stdout_sender, stdout_receiver) = std::sync::mpsc::channel();
+    let (stderr_sender, stderr_receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = child_stdout.read_to_end(&mut bytes);
+        let _ = stdout_sender.send(bytes);
+    });
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = child_stderr.read_to_end(&mut bytes);
+        let _ = stderr_sender.send(bytes);
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    kill_process_tree(child.id());
+                    let _ = child.kill();
+                    break child.wait().unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break child.wait().unwrap(),
+        }
+    };
+    if timed_out {
+        drop(writer);
+    } else {
+        let _ = writer.join();
+    }
+    let stdout = if timed_out {
+        stdout_receiver
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap_or_default()
+    } else {
+        stdout_receiver.recv().unwrap_or_default()
+    };
+    let stderr = if timed_out {
+        stderr_receiver
+            .recv_timeout(Duration::from_millis(200))
+            .unwrap_or_default()
+    } else {
+        stderr_receiver.recv().unwrap_or_default()
+    };
+    std::process::Output {
+        status,
+        stdout,
+        stderr,
+    }
+}
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.home);
+    }
+}
+
+#[cfg(unix)]
+struct ProbeTempDir(PathBuf);
+
+#[cfg(unix)]
+impl ProbeTempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "agy-node-probe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProbeTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -196,6 +336,112 @@ fn can_test_permissions() -> bool {
     Command::new("id").arg("-u").output().unwrap().stdout != b"0\n"
 }
 
+fn read_hook_env(path: &Path) -> (String, String) {
+    let text = fs::read_to_string(path).unwrap();
+    let mut node_options = String::new();
+    let mut payload = String::new();
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("NODE_OPTIONS=") {
+            node_options = value.to_owned();
+        } else if let Some(value) = line.strip_prefix("AGY_CLAUDE_HOOK_PAYLOAD=") {
+            payload = value.to_owned();
+        }
+    }
+    (node_options, payload)
+}
+
+fn read_hook_lines(path: &Path) -> Vec<Value> {
+    let (_node_options, payload) = read_hook_env(path);
+    let payload: Value = serde_json::from_str(&payload).unwrap();
+    payload["records"].as_array().unwrap().clone()
+}
+
+fn official_cost(
+    input: u64,
+    output: u64,
+    cache_creation: u64,
+    cache_read: u64,
+    rates: (f64, f64, f64, f64),
+) -> f64 {
+    let (input_rate, output_rate, cache_creation_rate, cache_read_rate) = rates;
+    (input as f64 * input_rate
+        + output as f64 * output_rate
+        + cache_creation as f64 * cache_creation_rate
+        + cache_read as f64 * cache_read_rate)
+        / 1_000_000.0
+}
+
+fn hook_capture_command(fixture: &Fixture, separator: bool, env_path: &Path) -> Command {
+    let empty_bin = fixture.home.join("empty-bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    let mut command = fixture.base_command();
+    if separator {
+        command.arg("--");
+    }
+    command
+        .arg(stub_binary())
+        .arg("--capture")
+        .arg(fixture.capture_path())
+        .arg("--env-hook")
+        .arg(env_path)
+        .env("PATH", &empty_bin);
+    command
+}
+
+#[cfg(unix)]
+fn node_executable(name: &str) -> Option<PathBuf> {
+    let output = Command::new(name)
+        .args(["--print", "process.execPath"])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let path = String::from_utf8(output.stdout).ok()?;
+    let path = path.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+#[cfg(unix)]
+fn node_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for name in ["node", "/opt/homebrew/bin/node"] {
+        let Some(path) = node_executable(name) else {
+            continue;
+        };
+        let resolved = fs::canonicalize(&path).unwrap_or(path);
+        if !candidates.iter().any(|existing| {
+            fs::canonicalize(existing)
+                .map(|value| value == resolved)
+                .unwrap_or(false)
+        }) {
+            candidates.push(resolved);
+        }
+    }
+    candidates
+}
+
+#[cfg(unix)]
+fn node_supports_import(node: &Path) -> bool {
+    let Some(output) = Command::new(node)
+        .arg("--version")
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+    else {
+        return false;
+    };
+    let version = String::from_utf8_lossy(&output.stdout);
+    let mut parts = version
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .filter_map(|part| part.parse::<u64>().ok());
+    match (parts.next(), parts.next()) {
+        (Some(major), Some(minor)) => major > 18 || (major == 18 && minor >= 18),
+        _ => false,
+    }
+}
 fn read_json(path: impl AsRef<std::path::Path>) -> Value {
     serde_json::from_reader(fs::File::open(path).unwrap()).unwrap()
 }
@@ -227,8 +473,8 @@ fn proto_bytes(out: &mut Vec<u8>, field: u8, value: &[u8]) {
 }
 
 fn encode_gen_metadata(
-    estimated_tokens_used: Option<u64>,
-    max_context_tokens: Option<u64>,
+    estimated_tokens_used: u64,
+    max_context_tokens: u64,
     entries: &[(Option<u64>, u64)],
     padding_len: usize,
 ) -> Vec<u8> {
@@ -242,15 +488,11 @@ fn encode_gen_metadata(
         proto_bytes(&mut breakdown, 1, &entry);
     }
     let mut context_window = Vec::new();
-    if let Some(used) = estimated_tokens_used {
-        proto_varint(&mut context_window, 1, used);
-    }
+    proto_varint(&mut context_window, 1, estimated_tokens_used);
     if !breakdown.is_empty() {
         proto_bytes(&mut context_window, 3, &breakdown);
     }
-    if let Some(limit) = max_context_tokens {
-        proto_varint(&mut context_window, 4, limit);
-    }
+    proto_varint(&mut context_window, 4, max_context_tokens);
     let mut chat_start = Vec::new();
     proto_bytes(&mut chat_start, 10, &context_window);
     let mut chat_model = Vec::new();
@@ -332,26 +574,17 @@ fn add_step(
     insert_step(conn, index, 15, 3, &blob);
 }
 
-fn write_git_repo(root: &Path, branch: &str, oid: &str, origin_url: Option<&str>) {
+fn write_git_repo(root: &Path, oid: &str, origin_url: Option<&str>) {
     let git = root.join(".git");
     fs::create_dir_all(git.join("refs/heads")).unwrap();
     fs::create_dir_all(git.join("refs/remotes/origin")).unwrap();
-    fs::write(git.join("HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
-    fs::write(git.join(format!("refs/heads/{branch}")), format!("{oid}\n")).unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(git.join("refs/heads/main"), format!("{oid}\n")).unwrap();
     let config = match origin_url {
         Some(url) => format!("[remote \"origin\"]\n\turl = {url}\n"),
         None => String::new(),
     };
     fs::write(git.join("config"), config).unwrap();
-}
-
-fn write_remote_ref(root: &Path, branch: &str, oid: &str) {
-    let git = root.join(".git");
-    fs::write(
-        git.join(format!("refs/remotes/origin/{branch}")),
-        format!("{oid}\n"),
-    )
-    .unwrap();
 }
 
 fn write_worktree(main_repo: &Path, checkout: &Path, id: &str, head: &str) {
@@ -372,7 +605,6 @@ fn assert_worktree(
     checkout_path: &Path,
     branch: &str,
     main_repo: &Path,
-    original_branch: &str,
 ) {
     assert_eq!(captured["workspace"]["git_worktree"], name);
     let worktree = &captured["worktree"];
@@ -383,19 +615,14 @@ fn assert_worktree(
         fs::canonicalize(worktree["original_cwd"].as_str().unwrap()).unwrap(),
         fs::canonicalize(main_repo).unwrap()
     );
-    assert_eq!(worktree["original_branch"], original_branch);
+    assert_eq!(worktree["original_branch"], "main");
 }
 
 fn find_cache_record(home: &Path) -> Option<Value> {
-    let root = home.join("agy-ccline/pr");
-    let user_dir = fs::read_dir(&root).ok()?.flatten().next()?.path();
-    for entry in fs::read_dir(user_dir).ok()?.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            return serde_json::from_slice(&fs::read(&path).ok()?).ok();
-        }
-    }
-    None
+    let path = cache_dir_entries(home)
+        .into_iter()
+        .find(|path| path.extension().is_some_and(|ext| ext == "json"))?;
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
 fn find_cache_record_named(home: &Path, name: &str) -> Option<Value> {
@@ -539,7 +766,6 @@ fn worker_env_dispatch_never_reaches_child() {
     command
         .arg(fixture.home.join("agy-ccline/pr"))
         .arg(&fixture.home)
-        .arg("main")
         .env("AGY_CCLINE_PR_WORKER", "1");
     let output = command.stdin(Stdio::null()).output().unwrap();
     assert!(output.status.success());
@@ -625,17 +851,30 @@ fn successful_child_output_is_forwarded_verbatim() {
 #[cfg(unix)]
 fn child_exit_returns_output_before_inherited_stdout_closes() {
     let fixture = Fixture::new();
-    let command = fixture.command(&["--out", "first line\nsecond line\n", "--hold-stdout"]);
+    let gate = fixture.home.join("hold-child-gate.txt");
+    let ack = fixture.home.join("hold-child-ack.txt");
+    let mut command = fixture.command(&[
+        "--out",
+        "first line\nsecond line\n",
+        "--hold-stdout",
+        "--trickle-stdout",
+    ]);
+    command
+        .env("STUB_HOLD_GATE", &gate)
+        .env("STUB_HOLD_ACK", &ack);
     let input = fixture.input("Gemini Fixture");
     let start = std::time::Instant::now();
     let output = run_command(command, &input);
     let elapsed = start.elapsed();
     assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "first line\nsecond line\n"
+    assert!(String::from_utf8_lossy(&output.stdout).starts_with("first line\nsecond line\n"));
+    assert!(elapsed < Duration::from_millis(2_500), "{elapsed:?}");
+    assert!(!ack.exists(), "helper must wait for the post-return gate");
+    fs::write(&gate, b"open").unwrap();
+    assert!(
+        wait_until(|| ack.exists(), Duration::from_millis(500)),
+        "normal exit must leave legitimate background helpers alive"
     );
-    assert!(elapsed < Duration::from_millis(1500), "{elapsed:?}");
 }
 
 #[test]
@@ -700,6 +939,25 @@ fn effort_is_unconditional_even_when_display_name_embeds_it() {
     input["effort"] = json!({"level": "low"});
     let captured = fixture.render_json(&input);
     assert_eq!(captured["effort"]["level"], "low");
+}
+
+#[test]
+fn bridge_turn_model_uses_stripped_display_name() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(false);
+    add_step(&conn, 1, fixture.now_ms - 1_000, 100, 900, 100, false);
+    drop(conn);
+    let mut input = fixture.input("Gemini 4 Neon (XHigh)");
+    input["model"]["effort"] = json!("xhigh");
+    let captured = fixture.render_json(&input);
+    assert_eq!(captured["model"]["display_name"], "Gemini 4 Neon");
+    let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(bridge["turn"]["model"], "Gemini 4 Neon");
+    let env_path = fixture.home.join("hook-env-model.txt");
+    let output = run_command(hook_capture_command(&fixture, true, &env_path), &input);
+    assert!(output.status.success());
+    let lines = read_hook_lines(&env_path);
+    assert_eq!(lines[0]["message"]["model"], "Gemini 4 Neon");
 }
 
 #[test]
@@ -771,8 +1029,7 @@ fn git_origin_url_shapes_parse_hosts_and_subgroups() {
         let repo = fixture
             .home
             .join(format!("repo-{}", owner.replace('/', "-")));
-        fs::create_dir_all(&repo).unwrap();
-        write_git_repo(&repo, "main", "abc123", Some(url));
+        write_git_repo(&repo, "abc123", Some(url));
         let mut input = fixture.input_in("Gemini Fixture", &repo);
         input["pr"] = json!({});
         let captured = fixture.render_json(&input);
@@ -796,8 +1053,7 @@ fn unsupported_and_missing_origins_produce_no_repo() {
         ("ipv6", "git://2001:db8::1/a/b"),
     ] {
         let repo = fixture.home.join(format!("bad-{label}"));
-        fs::create_dir_all(&repo).unwrap();
-        write_git_repo(&repo, "main", "abc123", Some(url));
+        write_git_repo(&repo, "abc123", Some(url));
         let input = fixture.input_in("Gemini Fixture", &repo);
         let captured = fixture.render_json(&input);
         assert!(
@@ -806,8 +1062,7 @@ fn unsupported_and_missing_origins_produce_no_repo() {
         );
     }
     let repo = fixture.home.join("no-origin");
-    fs::create_dir_all(&repo).unwrap();
-    write_git_repo(&repo, "main", "abc123", None);
+    write_git_repo(&repo, "abc123", None);
     let input = fixture.input_in("Gemini Fixture", &repo);
     let captured = fixture.render_json(&input);
     assert!(captured["workspace"].get("repo").is_none());
@@ -817,10 +1072,8 @@ fn unsupported_and_missing_origins_produce_no_repo() {
 fn linked_worktree_emits_full_metadata() {
     let fixture = Fixture::new();
     let main_repo = fixture.home.join("mainrepo");
-    fs::create_dir_all(&main_repo).unwrap();
     write_git_repo(
         &main_repo,
-        "main",
         "111aaa",
         Some("git@github.com:owner/project.git"),
     );
@@ -836,14 +1089,7 @@ fn linked_worktree_emits_full_metadata() {
     let mut input = fixture.input_in("Gemini Fixture", &checkout);
     input["pr"] = json!({});
     let captured = fixture.render_json(&input);
-    assert_worktree(
-        &captured,
-        "feature-wt",
-        &checkout,
-        "feature",
-        &main_repo,
-        "main",
-    );
+    assert_worktree(&captured, "feature-wt", &checkout, "feature", &main_repo);
 }
 
 #[test]
@@ -853,10 +1099,8 @@ fn symlinked_checkout_path_resolves_worktree_metadata() {
     let fixture = Fixture::new();
     let data = fixture.home.join("data");
     let main_repo = data.join("linkedmain");
-    fs::create_dir_all(&main_repo).unwrap();
     write_git_repo(
         &main_repo,
-        "main",
         "111aaa",
         Some("git@github.com:owner/project.git"),
     );
@@ -872,7 +1116,7 @@ fn symlinked_checkout_path_resolves_worktree_metadata() {
     let mut input = fixture.input_in("Gemini Fixture", &link);
     input["pr"] = json!({});
     let captured = fixture.render_json(&input);
-    assert_worktree(&captured, "linked-wt", &link, "feature", &main_repo, "main");
+    assert_worktree(&captured, "linked-wt", &link, "feature", &main_repo);
     let rel_checkout = data.join("trees/relwt");
     let rel_admin = main_repo.join(".git/worktrees/rel-wt");
     fs::create_dir_all(&rel_admin).unwrap();
@@ -892,17 +1136,14 @@ fn symlinked_checkout_path_resolves_worktree_metadata() {
     let mut input = fixture.input_in("Gemini Fixture", &view_link);
     input["pr"] = json!({});
     let captured = fixture.render_json(&input);
-    assert_worktree(
-        &captured, "rel-wt", &view_link, "rel-feat", &main_repo, "main",
-    );
+    assert_worktree(&captured, "rel-wt", &view_link, "rel-feat", &main_repo);
 }
 
 #[test]
 fn detached_head_and_bare_repo_have_no_branch_or_originals() {
     let fixture = Fixture::new();
     let main_repo = fixture.home.join("detachedmain");
-    fs::create_dir_all(&main_repo).unwrap();
-    write_git_repo(&main_repo, "main", "111aaa", None);
+    write_git_repo(&main_repo, "111aaa", None);
     let git = main_repo.join(".git");
     fs::write(git.join("config"), "[core]\n\tbare = true\n").unwrap();
     let checkout = fixture.home.join("checkout-detached");
@@ -922,7 +1163,7 @@ fn plain_worktrees_folder_and_submodule_gitfiles_are_not_worktrees() {
     let fixture = Fixture::new();
     let repo = fixture.home.join("foldercase");
     fs::create_dir_all(repo.join(".git/worktrees")).unwrap();
-    write_git_repo(&repo, "main", "111aaa", None);
+    write_git_repo(&repo, "111aaa", None);
     let nested = fixture.home.join("nestedcheckout");
     fs::create_dir_all(&nested).unwrap();
     fs::write(
@@ -935,8 +1176,7 @@ fn plain_worktrees_folder_and_submodule_gitfiles_are_not_worktrees() {
     assert!(captured["workspace"].get("git_worktree").is_none());
     assert!(captured["worktree"].is_null());
     let superproject = fixture.home.join("superproject");
-    fs::create_dir_all(&superproject).unwrap();
-    write_git_repo(&superproject, "main", "444ddd", None);
+    write_git_repo(&superproject, "444ddd", None);
     let module_git = superproject.join(".git/modules/sub");
     fs::create_dir_all(&module_git).unwrap();
     fs::write(module_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -956,8 +1196,7 @@ fn plain_worktrees_folder_and_submodule_gitfiles_are_not_worktrees() {
 fn config_comments_quoting_and_missing_workspace_are_handled() {
     let fixture = Fixture::new();
     let repo = fixture.home.join("quotedrepo");
-    fs::create_dir_all(&repo).unwrap();
-    write_git_repo(&repo, "main", "111aaa", None);
+    write_git_repo(&repo, "111aaa", None);
     fs::write(
         repo.join(".git/config"),
         "# comment line\n; another comment\n[core]\n\tbare = false\n[remote \"origin\"] ; tail\n\turl = \"git@github.com:owner/quoted.git\" # trailing\n",
@@ -982,13 +1221,7 @@ fn config_comments_quoting_and_missing_workspace_are_handled() {
 fn nested_subdirectory_discovers_git_metadata_upward() {
     let fixture = Fixture::new();
     let repo = fixture.home.join("nestedrepo");
-    fs::create_dir_all(&repo).unwrap();
-    write_git_repo(
-        &repo,
-        "main",
-        "111aaa",
-        Some("git@github.com:owner/project.git"),
-    );
+    write_git_repo(&repo, "111aaa", Some("git@github.com:owner/project.git"));
     let nested = repo.join("nested/sub");
     fs::create_dir_all(&nested).unwrap();
     let mut input = fixture.input_in("Gemini Fixture", &nested);
@@ -1003,8 +1236,7 @@ fn nested_subdirectory_discovers_git_metadata_upward() {
 fn section_names_are_case_insensitive_but_subsections_keep_case() {
     let fixture = Fixture::new();
     let repo = fixture.home.join("caserepo");
-    fs::create_dir_all(&repo).unwrap();
-    write_git_repo(&repo, "main", "111aaa", None);
+    write_git_repo(&repo, "111aaa", None);
     fs::write(
         repo.join(".git/config"),
         "[Remote   \"origin\"]\n\turl = git@github.com:owner/lower.git\n",
@@ -1250,6 +1482,34 @@ fn completed_rows_write_exact_speed_and_output_tokens() {
             {"name": "Messages", "kind": "used", "tokens": 131072},
             {"name": "Free space", "kind": "free", "tokens": 393216}
         ])
+    );
+}
+
+#[test]
+fn fast_completed_step_clears_stale_turn_tps() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(false);
+    add_step(&conn, 1, fixture.now_ms - 1_000, 100, 900, 200, false);
+    let mut fast = encode_timestamps(&[
+        (1, fixture.now_ms - 3_750),
+        (6, fixture.now_ms - 550),
+        (7, fixture.now_ms - 500),
+    ]);
+    proto_bytes(&mut fast, 9, &encode_usage(100, 900, 100, false));
+    insert_step(&conn, 2, 15, 3, &fast);
+    drop(conn);
+    fixture.render_json(&fixture.input("Gemini Fixture"));
+    let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(
+        bridge["turn"],
+        json!({
+            "model": "Gemini Fixture",
+            "ttft_ms": 3_200,
+            "tps": null,
+            "duration_ms": 3_250,
+            "output_tokens": 100,
+            "ended_at": fixture.now_ms - 500,
+        })
     );
 }
 
@@ -1510,10 +1770,9 @@ fn setup_pr_repo(
     pushed: bool,
 ) -> (PathBuf, Value) {
     let repo = fixture.home.join(name);
-    fs::create_dir_all(&repo).unwrap();
-    write_git_repo(&repo, "main", "111aaa", Some(origin_url));
+    write_git_repo(&repo, "111aaa", Some(origin_url));
     if pushed {
-        write_remote_ref(&repo, "main", "111aaa");
+        fs::write(repo.join(".git/refs/remotes/origin/main"), "111aaa\n").unwrap();
     }
     let input = fixture.input_in("Gemini Fixture", &repo);
     (repo, input)
@@ -1525,7 +1784,7 @@ fn run_pr_tick(
     record_dir: &Path,
     payload_file: Option<&Path>,
     envs: &[(&str, &str)],
-) -> std::process::Output {
+) {
     let mut command = fixture.command(&[]);
     install_mock_cli(fixture, &mut command, record_dir);
     if let Some(path) = payload_file {
@@ -1536,7 +1795,6 @@ fn run_pr_tick(
     }
     let output = run_command(command, input);
     assert!(output.status.success());
-    output
 }
 
 fn github_open_payload(url: &str, draft: bool, review: &str) -> String {
@@ -1545,10 +1803,10 @@ fn github_open_payload(url: &str, draft: bool, review: &str) -> String {
         .next()
         .and_then(|tail| tail.parse().ok())
         .unwrap_or(1);
-    json!({
-        "number": number, "url": url, "state": "OPEN",
+    json!([{
+        "number": number, "url": url,
         "isDraft": draft, "reviewDecision": review
-    })
+    }])
     .to_string()
 }
 
@@ -1567,7 +1825,13 @@ fn github_open_pr_flow_caches_and_injects() {
         ),
     )
     .unwrap();
-    run_pr_tick(&fixture, &input, &record_dir, Some(&payload_file), &[]);
+    run_pr_tick(
+        &fixture,
+        &input,
+        &record_dir,
+        Some(&payload_file),
+        &[("GH_REPO", "wrong/repo")],
+    );
     let first = read_json(fixture.capture_path());
     assert!(first["pr"].is_null());
     assert!(
@@ -1585,7 +1849,13 @@ fn github_open_pr_flow_caches_and_injects() {
         "https://github.com/owner/project/pull/1287"
     );
     assert_eq!(record["pr"]["review_state"], "approved");
-    run_pr_tick(&fixture, &input, &record_dir, Some(&payload_file), &[]);
+    run_pr_tick(
+        &fixture,
+        &input,
+        &record_dir,
+        Some(&payload_file),
+        &[("GH_REPO", "wrong/repo")],
+    );
     let second = read_json(fixture.capture_path());
     assert_eq!(second["pr"]["number"], 1287);
     assert_eq!(second["pr"]["review_state"], "approved");
@@ -1594,7 +1864,15 @@ fn github_open_pr_flow_caches_and_injects() {
     assert!(!fixture.home.join(".cache").exists());
     let log = fs::read_to_string(record_dir.join("gh.log")).unwrap();
     assert!(log.contains("auth\ntoken\n--no-refresh"), "{log}");
-    assert!(log.contains("pr\nview\n--json"), "{log}");
+    assert!(
+        log.contains("pr\nlist\n--repo\ngithub.com/owner/project\n--head\nmain\n--limit\n1\n"),
+        "{log}"
+    );
+    assert!(
+        log.contains("--json\nnumber,url,isDraft,reviewDecision\n"),
+        "{log}"
+    );
+    assert!(!log.contains("wrong/repo"), "{log}");
     let cache_file = cache_dir_entries(&fixture.home)
         .into_iter()
         .find(|path| path.extension().is_some_and(|ext| ext == "json"))
@@ -1602,7 +1880,13 @@ fn github_open_pr_flow_caches_and_injects() {
     let mut corrupt = record;
     corrupt["pr"] = Value::Null;
     fs::write(&cache_file, corrupt.to_string()).unwrap();
-    run_pr_tick(&fixture, &input, &record_dir, Some(&payload_file), &[]);
+    run_pr_tick(
+        &fixture,
+        &input,
+        &record_dir,
+        Some(&payload_file),
+        &[("GH_REPO", "wrong/repo")],
+    );
     assert!(read_json(fixture.capture_path())["pr"].is_null());
     assert!(
         wait_until(
@@ -1653,27 +1937,35 @@ fn github_draft_and_pending_review_states_map() {
 }
 
 #[test]
-fn github_no_pr_and_unpushed_branch_freeze_refresh() {
+fn github_no_pr_uses_uniform_five_minute_refresh() {
     let fixture = Fixture::new();
-    let (_repo, input) = setup_pr_repo(&fixture, "repo", "git@github.com:owner/project.git", false);
     let record_dir = fixture.home.join("records");
-    run_pr_tick(
-        &fixture,
-        &input,
-        &record_dir,
-        None,
-        &[
-            ("STUB_CLI_EXIT", "1"),
-            ("STUB_CLI_STDERR", "no pull requests found for branch"),
-        ],
-    );
-    assert!(wait_until(
-        || find_cache_record(&fixture.home).is_some(),
-        Duration::from_secs(8)
-    ));
-    let record = find_cache_record(&fixture.home).unwrap();
-    assert_eq!(record["state"], "none");
-    assert_eq!(record["refresh_at"], json!(u64::MAX));
+    let payload_file = fixture.home.join("gh-empty.json");
+    fs::write(&payload_file, "[]").unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for (name, pushed) in [("pushed", true), ("unpushed", false)] {
+        let (_repo, input) = setup_pr_repo(
+            &fixture,
+            name,
+            &format!("git@github.com:owner/{name}.git"),
+            pushed,
+        );
+        run_pr_tick(&fixture, &input, &record_dir, Some(&payload_file), &[]);
+        assert!(wait_until(
+            || find_cache_record_named(&fixture.home, name).is_some(),
+            Duration::from_secs(8)
+        ));
+        let record = find_cache_record_named(&fixture.home, name).unwrap();
+        assert_eq!(record["state"], "none", "{name}");
+        let refresh_at = record["refresh_at"].as_u64().unwrap();
+        assert!(
+            refresh_at >= now + 290 && refresh_at <= now + 310,
+            "{name}: {refresh_at}"
+        );
+    }
 }
 
 #[test]
@@ -1706,7 +1998,7 @@ fn auth_failure_caches_unavailable_for_one_hour() {
     );
     let log = fs::read_to_string(record_dir.join("gh.log")).unwrap();
     assert!(log.contains("auth"), "{log}");
-    assert!(!log.contains("pr\nview"), "{log}");
+    assert!(!log.contains("pr\nlist"), "{log}");
     let invocations_before = log.matches("---").count();
     fs::write(repo.join(".git/refs/heads/main"), "222bbb\n").unwrap();
     run_pr_tick(
@@ -1751,7 +2043,10 @@ fn gitlab_mr_flow_writes_kind_mr() {
     assert_eq!(record["pr"]["number"], 77);
     assert_eq!(record["pr"]["kind"], "mr");
     let log = fs::read_to_string(record_dir.join("glab.log")).unwrap();
-    assert!(log.contains("mr\nlist\n--source-branch\nmain"), "{log}");
+    assert!(
+        log.contains("mr\nlist\n-R\ngitlab.com/group/sub/project\n--source-branch\nmain"),
+        "{log}"
+    );
     for (repo_name, payload) in [
         (
             "nostate",
@@ -1976,24 +2271,30 @@ fn fetch_head_and_packed_refs_invalidate_git_token() {
     );
     fs::create_dir_all(repo2.join(".git/refs/remotes/origin/feat")).unwrap();
     fs::write(repo2.join(".git/refs/remotes/origin/feat/main"), "444ddd\n").unwrap();
+    let empty_payload = fixture.home.join("gh-empty.json");
+    fs::write(&empty_payload, "[]").unwrap();
     run_pr_tick(
         &fixture,
         &input2,
         &fixture.home.join("records2"),
-        Some(&payload_file),
-        &[
-            ("STUB_CLI_EXIT", "1"),
-            ("STUB_CLI_STDERR", "no pull requests found for branch"),
-        ],
+        Some(&empty_payload),
+        &[],
     );
     assert!(wait_until(
-        || {
-            find_cache_record_named(&fixture.home, "project-two").is_some_and(|record| {
-                record["state"] == "none" && record["refresh_at"] == json!(u64::MAX)
-            })
-        },
+        || find_cache_record_named(&fixture.home, "project-two").is_some(),
         Duration::from_secs(8),
     ));
+    let record = find_cache_record_named(&fixture.home, "project-two").unwrap();
+    assert_eq!(record["state"], "none", "{record}");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let refresh_at = record["refresh_at"].as_u64().unwrap();
+    assert!(
+        refresh_at >= now + 290 && refresh_at <= now + 310,
+        "{refresh_at}"
+    );
 }
 
 #[test]
@@ -2013,20 +2314,112 @@ fn null_cost_is_created_with_api_duration() {
 }
 
 #[test]
-#[cfg(unix)]
-fn trickle_descendant_cannot_extend_total_drain_deadline() {
+fn null_total_cost_with_invalid_total_usd_is_preserved() {
     let fixture = Fixture::new();
-    let command = fixture.command(&["--trickle-stdout", "--out", "start\n"]);
-    let input = fixture.input("Gemini Fixture");
+    let conn = fixture.database(false);
+    add_step(&conn, 1, fixture.now_ms - 30_000, 100, 900, 100, false);
+    add_step(&conn, 2, fixture.now_ms - 1_000, 420_000, 0, 100, true);
+    drop(conn);
+    let mut input = fixture.input("Gemini 4 Neon");
+    input["cost"] = json!({"total_cost_usd": null, "total_usd": -2.0});
+    let captured = fixture.render_json(&input);
+    assert!(captured["cost"]["total_cost_usd"].is_null());
+    assert_eq!(captured["cost"]["total_usd"], json!(-2.0));
+}
+
+#[test]
+#[cfg(unix)]
+fn stalled_target_timeout_kills_process_group() {
+    let fixture = Fixture::new();
+    let pid_file = fixture.home.join("timeout-pids.txt");
+    let mut input = fixture.input("Gemini Fixture");
+    input["padding"] = json!("x".repeat(200_000));
+    let mut command = fixture.base_command();
+    command
+        .arg("--")
+        .arg(stub_binary())
+        .arg("--timeout-victim")
+        .env("STUB_TIMEOUT_PID_FILE", &pid_file);
     let start = std::time::Instant::now();
-    let output = run_command(command, &input);
+    let output = run_command_timeout(command, &input, Duration::from_secs(8));
     let elapsed = start.elapsed();
     assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
     assert!(
-        elapsed < Duration::from_millis(300),
-        "drain must finish well under the 400 ms trickle: {elapsed:?}"
+        elapsed >= Duration::from_millis(4_300),
+        "target must reach the 4.5 s deadline: {elapsed:?}"
     );
-    assert!(String::from_utf8_lossy(&output.stdout).starts_with("start\n"));
+    assert!(
+        elapsed < Duration::from_secs(7),
+        "target must not exceed the deadline: {elapsed:?}"
+    );
+    let text = fs::read_to_string(&pid_file).unwrap();
+    let pids: Vec<u32> = text.lines().filter_map(|line| line.parse().ok()).collect();
+    assert_eq!(pids.len(), 2, "{text}");
+    for pid in &pids {
+        assert!(*pid > 1, "refusing to signal non-child pid {pid}");
+    }
+    let alive = |pid: u32| {
+        Command::new("/bin/kill")
+            .args(["-s", "0", "--", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
+    let all_dead = wait_until(
+        || pids.iter().all(|pid| !alive(*pid)),
+        Duration::from_millis(500),
+    );
+    for pid in &pids {
+        if alive(*pid) {
+            kill_pid(*pid);
+        }
+    }
+    assert!(all_dead, "timeout must kill the target process group");
+}
+
+#[test]
+#[cfg(unix)]
+fn bulk_stdout_is_bounded_without_pipe_deadlock() {
+    let fixture = Fixture::new();
+    let command = fixture.command(&["--bulk-stdout"]);
+    let input = fixture.input("Gemini Fixture");
+    let start = std::time::Instant::now();
+    let output = run_command_timeout(command, &input, Duration::from_secs(5));
+    assert!(output.status.success());
+    assert_eq!(output.stdout.len(), 256 * 1024);
+    assert!(output.stdout.iter().all(|byte| *byte == b'x'));
+    assert!(output.stderr.is_empty());
+    assert!(start.elapsed() < Duration::from_secs(3));
+
+    let command = fixture.command(&["--bulk-stdout", "--exit", "3"]);
+    let output = run_command_timeout(command, &input, Duration::from_secs(5));
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn non_null_invalid_upstream_cost_is_preserved() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(false);
+    add_step(&conn, 1, fixture.now_ms - 30_000, 100, 900, 100, false);
+    add_step(&conn, 2, fixture.now_ms - 1_000, 420_000, 0, 100, true);
+    drop(conn);
+    for (index, invalid) in [json!("unknown"), json!(-2.0)].into_iter().enumerate() {
+        let mut input = fixture.input("Gemini 4 Neon");
+        input["cost"] = json!({"total_cost_usd": invalid});
+        let env_path = fixture
+            .home
+            .join(format!("hook-env-invalid-cost-{index}.txt"));
+        let output = run_command(hook_capture_command(&fixture, true, &env_path), &input);
+        assert!(output.status.success());
+        let captured = read_json(fixture.capture_path());
+        assert_eq!(captured["cost"]["total_cost_usd"], invalid);
+        let lines = read_hook_lines(&env_path);
+        assert!(lines.iter().all(|line| line.get("costUSD").is_none()));
+    }
 }
 
 #[test]
@@ -2091,7 +2484,7 @@ fn ccline_directory_gate_skips_bridge_creation_but_keeps_session_metrics() {
     add_gen_metadata(
         &conn,
         1,
-        &encode_gen_metadata(Some(150_000), Some(512_000), &[(Some(7), 150_000)], 0),
+        &encode_gen_metadata(150_000, 512_000, &[(Some(7), 150_000)], 0),
     );
     drop(conn);
     let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
@@ -2146,8 +2539,8 @@ fn gen_metadata_breakdown_decodes_inline_and_large_blobs() {
             let fixture = Fixture::new();
             let conn = fixture.database(wal);
             add_step(&conn, 1, fixture.now_ms - 1000, 100, 900, 200, false);
-            let stale = encode_gen_metadata(Some(10), Some(100), &[(Some(7), 10)], 0);
-            let latest = encode_gen_metadata(Some(150_000), Some(512_000), &entries, padding_len);
+            let stale = encode_gen_metadata(10, 100, &[(Some(7), 10)], 0);
+            let latest = encode_gen_metadata(150_000, 512_000, &entries, padding_len);
             if padding_len > 0 {
                 assert!(latest.len() > 2_097_152);
             }
@@ -2235,6 +2628,927 @@ fn output_style_synthesizes_formatted_tokens_and_preserves_existing() {
     }
 }
 
+#[test]
+fn current_usage_backfills_from_latest_done_step_and_preserves_untouched_fields() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(false);
+    add_step(&conn, 1, fixture.now_ms - 1000, 150_000, 60_000, 100, false);
+    drop(conn);
+
+    let mut input = fixture.input("Gemini Fixture");
+    input["context_window"]["total_output_tokens"] = json!(2_000);
+    input["cost"]["total_duration_ms"] = json!(777);
+    input["thinking"] = json!({"enabled": true});
+    let captured = fixture.render_json(&input);
+    assert_eq!(
+        captured["context_window"]["current_usage"],
+        json!({
+            "input_tokens": 150_000,
+            "output_tokens": 100,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 60_000,
+        })
+    );
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(75.0)
+    );
+    assert_eq!(captured["exceeds_200k_tokens"], json!(true));
+    assert_eq!(
+        captured["context_window"]["total_output_tokens"],
+        json!(2_000)
+    );
+    assert_eq!(captured["cost"]["total_duration_ms"], json!(777));
+    assert_eq!(captured["thinking"], json!({"enabled": true}));
+}
+
+#[test]
+fn current_usage_fallback_without_database_preserves_output_style_behavior() {
+    let fixture = Fixture::new();
+
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert_eq!(
+        captured["context_window"]["current_usage"],
+        json!({
+            "input_tokens": 131_072,
+            "output_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        })
+    );
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(75.0)
+    );
+    assert_eq!(captured["exceeds_200k_tokens"], json!(false));
+    assert_eq!(captured["output_style"]["name"], "131k used");
+}
+
+#[test]
+fn current_usage_preserves_upstream_values_and_skips_zero_percent() {
+    let fixture = Fixture::new();
+    let mut input = fixture.input("Gemini Fixture");
+    input["context_window"]["current_usage"] = json!({
+        "input_tokens": 150_000,
+        "output_tokens": 100,
+        "cache_creation_input_tokens": 60_000,
+        "cache_read_input_tokens": 0,
+    });
+    input["exceeds_200k_tokens"] = json!(false);
+
+    let captured = fixture.render_json(&input);
+    assert_eq!(
+        captured["context_window"]["current_usage"],
+        json!({
+            "input_tokens": 150_000,
+            "output_tokens": 100,
+            "cache_creation_input_tokens": 60_000,
+            "cache_read_input_tokens": 0,
+        })
+    );
+    assert_eq!(captured["exceeds_200k_tokens"], json!(false));
+
+    let mut zero = fixture.input("Gemini Fixture");
+    zero["context_window"]["used_percentage"] = json!(0.0);
+    let captured = fixture.render_json(&zero);
+    assert!(captured["context_window"].get("current_usage").is_none());
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(100.0)
+    );
+    assert_eq!(captured["exceeds_200k_tokens"], json!(false));
+}
+
+#[test]
+fn remaining_percentage_clamps_and_preserves_existing_values() {
+    let fixture = Fixture::new();
+    let mut input = fixture.input("Gemini Fixture");
+    input["context_window"]["used_percentage"] = json!(150.0);
+    let captured = fixture.render_json(&input);
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(0.0)
+    );
+
+    let mut preserved = fixture.input("Gemini Fixture");
+    preserved["context_window"]["remaining_percentage"] = json!(42.5);
+    let captured = fixture.render_json(&preserved);
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(42.5)
+    );
+}
+
+#[test]
+fn cwd_workspace_reciprocal_backfill_preserves_non_object_workspace() {
+    let fixture = Fixture::new();
+    let home = json!(fixture.home.to_string_lossy());
+
+    let mut missing_cwd = fixture.input("Gemini Fixture");
+    missing_cwd.as_object_mut().unwrap().remove("cwd");
+    let captured = fixture.render_json(&missing_cwd);
+    assert_eq!(captured["cwd"], home);
+    assert_eq!(captured["workspace"]["current_dir"], home);
+
+    let mut missing_workspace = fixture.input("Gemini Fixture");
+    missing_workspace
+        .as_object_mut()
+        .unwrap()
+        .remove("workspace");
+    let captured = fixture.render_json(&missing_workspace);
+    assert_eq!(
+        captured["workspace"],
+        json!({"current_dir": fixture.home.to_string_lossy()})
+    );
+
+    let mut null_workspace = fixture.input("Gemini Fixture");
+    null_workspace["workspace"] = Value::Null;
+    let captured = fixture.render_json(&null_workspace);
+    assert_eq!(
+        captured["workspace"],
+        json!({"current_dir": fixture.home.to_string_lossy()})
+    );
+
+    let mut project_only = fixture.input("Gemini Fixture");
+    project_only["workspace"] = json!({"project_dir": fixture.home.to_string_lossy()});
+    let captured = fixture.render_json(&project_only);
+    assert_eq!(captured["workspace"]["current_dir"], home);
+    assert_eq!(captured["workspace"]["project_dir"], home);
+
+    let mut non_object = fixture.input("Gemini Fixture");
+    non_object["workspace"] = json!("not-an-object");
+    let captured = fixture.render_json(&non_object);
+    assert_eq!(captured["workspace"], json!("not-an-object"));
+}
+
+#[test]
+fn hook_injects_uniformly_and_payload_matches_db_totals() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(true);
+    add_step(&conn, 1, fixture.now_ms - 30_000, 100, 900, 100, false);
+    add_step(&conn, 2, fixture.now_ms - 1_000, 420_000, 0, 100, true);
+    drop(conn);
+    let input = fixture.input("Gemini Fixture");
+
+    for separator in [false, true] {
+        let env_path = fixture.home.join(format!("hook-env-{separator}.txt"));
+        let mut command = hook_capture_command(&fixture, separator, &env_path);
+        command.env("NODE_OPTIONS", "--max-old-space-size=64");
+        let output = run_command(command, &input);
+        assert!(output.status.success());
+
+        let (node_options, payload) = read_hook_env(&env_path);
+        assert!(
+            node_options
+                .starts_with("--max-old-space-size=64 --import=data:text/javascript;base64,"),
+            "{node_options}"
+        );
+        assert_eq!(node_options.split_whitespace().count(), 2);
+        let payload: Value = serde_json::from_str(&payload).unwrap();
+        let captured = read_json(fixture.capture_path());
+        let slug = payload["slug"].as_str().unwrap();
+        assert_eq!(Path::new(slug).components().count(), 1, "{slug}");
+        let transcript = fixture
+            .home
+            .join(".claude")
+            .join("projects")
+            .join(slug)
+            .join("fixture-session.jsonl");
+        assert_eq!(
+            captured["transcript_path"],
+            json!(transcript.to_string_lossy())
+        );
+        let roots = payload["roots"].as_array().unwrap();
+        let claude_root = fixture.home.join(".claude");
+        let canonical_root = fs::canonicalize(&fixture.home).unwrap().join(".claude");
+        assert!(
+            roots.contains(&json!(claude_root.to_string_lossy())),
+            "{roots:?}"
+        );
+        assert!(
+            roots.contains(&json!(canonical_root.to_string_lossy())),
+            "{roots:?}"
+        );
+        assert_eq!(payload["file"], json!("fixture-session.jsonl"));
+        assert_eq!(payload["mtimeMs"], json!(fixture.now_ms - 1_000));
+
+        let lines = payload["records"].as_array().unwrap().clone();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["type"], json!("assistant"));
+        assert_eq!(lines[0]["requestId"], json!("agy-req-0"));
+        assert_eq!(
+            lines[0]["message"]["usage"],
+            json!({
+                "input_tokens": 100,
+                "output_tokens": 100,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 900,
+            })
+        );
+        assert_eq!(lines[0]["costUSD"], json!(0.0));
+        assert_eq!(lines[1]["type"], json!("assistant"));
+        assert_eq!(lines[1]["requestId"], json!("agy-req-1"));
+        assert_eq!(lines[1]["costUSD"], json!(0.42));
+        assert_eq!(
+            lines[1]["message"]["usage"],
+            json!({
+                "input_tokens": 420_000,
+                "output_tokens": 100,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+            })
+        );
+        assert_eq!(lines[1]["message"]["stop_reason"], json!("end_turn"));
+        assert_eq!(lines[1]["timestamp"], json!(fixture.now_ms - 1_000));
+        assert_eq!(
+            lines[2],
+            json!({"type": "summary", "summary": "Fixture session"})
+        );
+    }
+}
+
+#[test]
+fn hook_omits_costusd_when_absent() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(false);
+    add_step(&conn, 1, fixture.now_ms - 1_000, 100, 900, 100, false);
+    drop(conn);
+    let mut input = fixture.input("Gemini Fixture");
+    input.as_object_mut().unwrap().remove("cost");
+    let env_path = fixture.home.join("hook-env-no-cost.txt");
+
+    let output = run_command(hook_capture_command(&fixture, true, &env_path), &input);
+    assert!(output.status.success());
+    let lines = read_hook_lines(&env_path);
+    let captured = read_json(fixture.capture_path());
+    assert!(captured["cost"].get("total_cost_usd").is_none());
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].get("costUSD").is_none());
+    assert_eq!(lines[0]["message"]["usage"]["input_tokens"], json!(100));
+    assert_eq!(lines[1]["type"], json!("summary"));
+}
+
+#[test]
+fn pricing_backfills_official_model_costs_and_splits_lines() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(false);
+    add_step(
+        &conn,
+        1,
+        fixture.now_ms - 30_000,
+        1_000_000,
+        1_000_000,
+        100_000,
+        false,
+    );
+    add_step(
+        &conn,
+        2,
+        fixture.now_ms - 1_000,
+        2_000_000,
+        500_000,
+        200_000,
+        false,
+    );
+    drop(conn);
+    let mut input = fixture.input("Gemini 4 Neon (XHigh)");
+    input.as_object_mut().unwrap().remove("cost");
+    let env_path = fixture.home.join("hook-env-pricing.txt");
+
+    let output = run_command(hook_capture_command(&fixture, true, &env_path), &input);
+    assert!(output.status.success());
+    let captured = read_json(fixture.capture_path());
+    let lines = read_hook_lines(&env_path);
+    let rates = (3.0, 15.0, 0.0, 0.15);
+    let prior_cost = official_cost(1_000_000, 100_000, 0, 1_000_000, rates);
+    let latest_cost = official_cost(2_000_000, 200_000, 0, 500_000, rates);
+    let total_cost = prior_cost + latest_cost;
+    assert_eq!(captured["cost"]["total_cost_usd"], json!(total_cost));
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["costUSD"], json!(prior_cost));
+    assert_eq!(lines[1]["costUSD"], json!(latest_cost));
+}
+
+#[test]
+fn pricing_preserves_upstream_cost_and_zeroes_prior_line() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(false);
+    add_step(&conn, 1, fixture.now_ms - 30_000, 100, 900, 100, false);
+    add_step(&conn, 2, fixture.now_ms - 1_000, 420_000, 0, 100, true);
+    drop(conn);
+    let mut input = fixture.input("Gemini 4 Neon (XHigh)");
+    input["cost"]["total_usd"] = json!(1.23);
+    let env_path = fixture.home.join("hook-env-upstream-pricing.txt");
+
+    let output = run_command(hook_capture_command(&fixture, true, &env_path), &input);
+    assert!(output.status.success());
+    let captured = read_json(fixture.capture_path());
+    let lines = read_hook_lines(&env_path);
+    assert_eq!(captured["cost"]["total_cost_usd"], json!(1.23));
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["costUSD"], json!(0.0));
+    assert_eq!(lines[1]["costUSD"], json!(1.23));
+}
+
+#[test]
+fn pricing_applies_official_agy_model_rates() {
+    let fixture = Fixture::new();
+    let current_usage = |usage: [u64; 4]| {
+        json!({
+            "input_tokens": usage[0],
+            "output_tokens": usage[1],
+            "cache_creation_input_tokens": usage[2],
+            "cache_read_input_tokens": usage[3],
+        })
+    };
+    let cost_for = |id: &str, display: &str, usage: [u64; 4]| {
+        let mut input = fixture.input("Gemini Fixture");
+        input["model"]["id"] = json!(id);
+        input["model"]["display_name"] = json!(display);
+        input.as_object_mut().unwrap().remove("cost");
+        input["context_window"] = json!({
+            "context_window_size": 524288,
+            "current_usage": current_usage(usage),
+        });
+        let captured = fixture.render_json(&input);
+        captured["cost"]["total_cost_usd"].as_f64().unwrap()
+    };
+
+    let usage = [10_000, 1_000, 3_000, 2_000];
+    let [input, output, cache_creation, cache_read] = usage;
+    for (id, display, rates) in [
+        ("gemini-4-carbon", "Gemini 4 Carbon", (4.0, 20.0, 0.0, 0.20)),
+        ("gemini-4-argon", "Gemini 4 Argon", (4.0, 20.0, 0.0, 0.20)),
+        ("gemini-4-neon", "Gemini 4 Neon", (3.0, 15.0, 0.0, 0.15)),
+        (
+            "gemini-4-hydrogen",
+            "Gemini 4 Hydrogen",
+            (1.5, 7.5, 0.0, 0.075),
+        ),
+        (
+            "gemini-3.8-flash",
+            "Gemini 3.8 Flash",
+            (0.75, 3.75, 0.0, 0.075),
+        ),
+        ("claude-opus-5.5", "Claude Opus 5.5", (4.0, 20.0, 5.0, 0.20)),
+        (
+            "claude-sonnet-5.5",
+            "Claude Sonnet 5.5",
+            (2.0, 10.0, 2.5, 0.10),
+        ),
+    ] {
+        let expected = official_cost(input, output, cache_creation, cache_read, rates);
+        assert_eq!(cost_for(id, "Unknown Display", usage), expected, "{id}");
+        assert_eq!(
+            cost_for("unknown-id", display, usage),
+            expected,
+            "{display}"
+        );
+    }
+
+    let mut non_object = fixture.input("Gemini Fixture");
+    non_object["model"]["id"] = json!("gemini-4-neon");
+    non_object["model"]["display_name"] = json!("Unknown Display");
+    non_object["cost"] = json!("custom");
+    non_object["context_window"] = json!({
+        "context_window_size": 524288,
+        "current_usage": current_usage([1_000, 100, 0, 0]),
+    });
+    let captured = fixture.render_json(&non_object);
+    assert_eq!(captured["cost"], json!("custom"));
+
+    let mut unlisted = fixture.input("Unknown Display");
+    unlisted["model"]["id"] = json!("unknown-id");
+    unlisted.as_object_mut().unwrap().remove("cost");
+    unlisted["context_window"] = json!({
+        "context_window_size": 524288,
+        "current_usage": current_usage(usage),
+    });
+    let captured = fixture.render_json(&unlisted);
+    assert!(captured["cost"].get("total_cost_usd").is_none());
+}
+
+#[test]
+fn hook_skips_unsafe_session_id() {
+    let fixture = Fixture::new();
+    let mut input = fixture.input("Gemini Fixture");
+    for (index, session_id) in ["../unsafe", ".", "a:b"].into_iter().enumerate() {
+        input["session_id"] = json!(session_id);
+        let env_path = fixture.home.join(format!("hook-env-unsafe-{index}.txt"));
+        let output = run_command(hook_capture_command(&fixture, true, &env_path), &input);
+        assert!(output.status.success());
+        let captured = read_json(fixture.capture_path());
+        assert!(captured.get("transcript_path").is_none());
+        assert_eq!(read_hook_env(&env_path), (String::new(), String::new()));
+    }
+}
+
+#[test]
+fn hook_skips_empty_data_session() {
+    let fixture = Fixture::new();
+    let mut input = fixture.input("Gemini Fixture");
+    input.as_object_mut().unwrap().remove("cost");
+    input.as_object_mut().unwrap().remove("conversation_title");
+    input["context_window"]["used_percentage"] = json!(0.0);
+    let env_path = fixture.home.join("hook-env-empty.txt");
+
+    let output = run_command(hook_capture_command(&fixture, true, &env_path), &input);
+    assert!(output.status.success());
+    let captured = read_json(fixture.capture_path());
+    assert!(captured.get("transcript_path").is_none());
+    assert_eq!(read_hook_env(&env_path), (String::new(), String::new()));
+}
+
+#[cfg(unix)]
+#[test]
+fn node_zero_file_virtual_transcript_end_to_end() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let claude_home = fixture.home.join(".claude");
+    fs::remove_dir_all(&claude_home).unwrap();
+    assert!(!claude_home.exists());
+
+    let conn = fixture.database(true);
+    add_step(&conn, 1, fixture.now_ms - 30_000, 100, 900, 100, false);
+    add_step(&conn, 2, fixture.now_ms - 1_000, 420_000, 0, 100, true);
+    drop(conn);
+
+    let input = fixture.input("Gemini Fixture");
+    let env_path = fixture.home.join("hook-env.txt");
+    let output = run_command(hook_capture_command(&fixture, true, &env_path), &input);
+    assert!(output.status.success());
+    let payload: Value = serde_json::from_str(&read_hook_env(&env_path).1).unwrap();
+    let slug = payload["slug"].as_str().unwrap();
+    let config_root = fixture.home.join("claude-config");
+    let projects_root = config_root.join("projects");
+    let project_dir = projects_root.join(slug);
+    fs::create_dir_all(&project_dir).unwrap();
+    let real_file = project_dir.join("real.jsonl");
+    fs::write(&real_file, "{\"type\":\"real\"}\n").unwrap();
+    let transcript = project_dir.join("fixture-session.jsonl");
+    let home_transcript = claude_home
+        .join("projects")
+        .join(slug)
+        .join("fixture-session.jsonl");
+    let probe_root = ProbeTempDir::new();
+    let script = probe_root.path().join("probe.mjs");
+    fs::write(
+        &script,
+        r##"import { accessSync, createReadStream, existsSync, lstatSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { access, lstat, open, readFile, readdir, realpath, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const cjsFs = require('node:fs');
+const cjsFsp = require('node:fs/promises');
+const failures = [];
+const check = (condition, label) => {
+  if (!condition) failures.push(label);
+};
+const inputText = await new Promise((resolve, reject) => {
+  let text = '';
+  process.stdin.on('data', (chunk) => { text += chunk; });
+  process.stdin.on('error', reject);
+  process.stdin.on('end', () => resolve(text));
+});
+const input = JSON.parse(inputText);
+const transcript = input.transcript_path;
+const projectDir = process.env.TEST_PROJECT_DIR;
+const projectsRoot = process.env.TEST_PROJECTS_ROOT;
+const homeTranscript = process.env.TEST_HOME_TRANSCRIPT;
+const realFile = process.env.TEST_REAL_FILE;
+const sessionFile = process.env.TEST_SESSION_FILE;
+const slug = process.env.TEST_SLUG;
+
+const esmText = await readFile(transcript, 'utf8');
+const syncText = readFileSync(transcript, 'utf8');
+const cjsText = cjsFs.readFileSync(transcript, 'utf8');
+const homeText = cjsFs.readFileSync(homeTranscript, 'utf8');
+const cjsPromiseText = await cjsFsp.readFile(homeTranscript, 'utf8');
+const callbackText = await new Promise((resolve, reject) => {
+  cjsFs.readFile(transcript, 'utf8', (error, value) => error ? reject(error) : resolve(value));
+});
+for (const [label, value] of [
+  ['sync readFileSync', syncText],
+  ['CJS readFileSync', cjsText],
+  ['home virtual readFileSync', homeText],
+  ['CJS promises readFile', cjsPromiseText],
+  ['callback readFile', callbackText],
+]) {
+  check(value === esmText, label);
+}
+check(existsSync(transcript), 'existsSync primary transcript');
+check(existsSync(homeTranscript), 'existsSync home transcript');
+
+const streamText = await new Promise((resolve, reject) => {
+  let text = '';
+  createReadStream(transcript, { encoding: 'utf8' })
+    .on('data', (chunk) => { text += chunk; })
+    .on('error', reject)
+    .on('end', () => resolve(text));
+});
+check(streamText === esmText, 'createReadStream full read');
+const streamSlice = await new Promise((resolve, reject) => {
+  let text = '';
+  createReadStream(transcript, { encoding: 'utf8', start: 1, end: 8 })
+    .on('data', (chunk) => { text += chunk; })
+    .on('error', reject)
+    .on('end', () => resolve(text));
+});
+check(streamSlice === Buffer.from(esmText, 'utf8').subarray(1, 9).toString(), 'createReadStream byte range');
+
+const primaryStats = await stat(transcript);
+check(primaryStats.isFile() && !primaryStats.isDirectory(), 'promise stat virtual file');
+check(primaryStats.size === Buffer.byteLength(esmText), 'promise stat size');
+check(statSync(homeTranscript).isFile(), 'statSync home file');
+
+const promiseNames = await readdir(projectDir);
+const syncNames = readdirSync(projectDir);
+for (const [label, names] of [['promise readdir', promiseNames], ['sync readdir', syncNames]]) {
+  check(names.includes(sessionFile), `${label} includes virtual transcript`);
+  check(names.includes('real.jsonl'), `${label} merges real entry`);
+}
+const dirents = await readdir(projectDir, { withFileTypes: true });
+const virtualDirent = dirents.find((entry) => entry.name === sessionFile);
+const realDirent = dirents.find((entry) => entry.name === 'real.jsonl');
+check(Boolean(virtualDirent && virtualDirent.isFile() && !virtualDirent.isDirectory()), 'virtual dirent type');
+check(Boolean(realDirent && realDirent.isFile()), 'real dirent type');
+const recursiveNames = readdirSync(projectsRoot, { recursive: true }).map(String);
+check(recursiveNames.some((name) => name.endsWith(path.join(slug, sessionFile))), 'recursive readdir virtual transcript');
+const recursiveDirents = readdirSync(projectsRoot, { withFileTypes: true, recursive: true });
+const virtualRecursive = recursiveDirents.find((entry) => entry.name === sessionFile);
+check(Boolean(virtualRecursive), 'recursive virtual dirent exists');
+check(virtualRecursive?.parentPath === projectDir && virtualRecursive?.path === projectDir, 'recursive virtual dirent parent paths');
+const bufferNames = readdirSync(projectDir, { encoding: 'buffer' });
+check(bufferNames.every((name) => Buffer.isBuffer(name)), 'readdir buffer names are buffers');
+check(bufferNames.some((name) => name.toString() === sessionFile), 'readdir buffer includes virtual transcript');
+const bufferDirents = readdirSync(projectDir, { withFileTypes: true, encoding: 'buffer' });
+const bufferVirtual = bufferDirents.find((entry) => Buffer.isBuffer(entry.name) && entry.name.toString() === sessionFile);
+check(Boolean(bufferVirtual), 'readdir buffer dirent name');
+check(readFileSync(realFile, 'utf8').includes('"type":"real"'), 'real jsonl remains readable');
+const realFdHandle = await open(realFile, 'r');
+const fdText = await new Promise((resolve, reject) => {
+  let text = '';
+  createReadStream(transcript, { fd: realFdHandle.fd, encoding: 'utf8', autoClose: false })
+    .on('data', (chunk) => { text += chunk; })
+    .on('error', reject)
+    .on('end', () => resolve(text));
+});
+check(fdText.includes('"type":"real"'), 'createReadStream fd reads real fd');
+await realFdHandle.close();
+
+const bigintSync = statSync(transcript, { bigint: true });
+const bytes = Buffer.from(esmText, 'utf8');
+check(bigintSync.isFile() && !bigintSync.isDirectory(), 'bigint stat file');
+check(typeof bigintSync.ino === 'bigint' && bigintSync.ino > 0n, 'bigint stat inode');
+const mtimeInstant = statSync(transcript).mtimeInstant;
+check(mtimeInstant === undefined || Boolean(globalThis.Temporal && mtimeInstant instanceof globalThis.Temporal.Instant), 'number mtimeInstant');
+const bigMtimeInstant = statSync(transcript, { bigint: true }).mtimeInstant;
+check(bigMtimeInstant === undefined || Boolean(globalThis.Temporal && bigMtimeInstant instanceof globalThis.Temporal.Instant), 'bigint mtimeInstant');
+const bigintHandle = await open(transcript, 'r');
+const bigintHandleStats = await bigintHandle.stat({ bigint: true });
+check(bigintHandleStats.isFile() && typeof bigintHandleStats.ino === 'bigint', 'bigint handle stat');
+await bigintHandle.close();
+check(statSync(transcript, { throwIfNoEntry: false })?.isFile(), 'sync stat missing fallback file');
+check(lstatSync(transcript, { throwIfNoEntry: false })?.isFile(), 'sync lstat missing fallback file');
+check(statSync(path.join(projectDir, 'missing.jsonl'), { throwIfNoEntry: false }) === undefined, 'sync stat unknown undefined');
+check((await stat(transcript, { throwIfNoEntry: false }))?.isFile(), 'promise stat missing fallback file');
+check((await lstat(transcript, { throwIfNoEntry: false }))?.isFile(), 'promise lstat missing fallback file');
+const nativeMissing = await stat(path.join(input.cwd, 'agy-missing-native.jsonl'), { throwIfNoEntry: false })
+  .catch((error) => {
+    if (error.code !== 'ENOENT') {
+      throw error;
+    }
+    return false;
+  });
+if (nativeMissing === undefined) {
+  check((await stat(path.join(projectDir, 'missing.jsonl'), { throwIfNoEntry: false })) === undefined, 'promise stat unknown undefined');
+}
+
+check(realpathSync(transcript) === transcript, 'realpathSync virtual path');
+const realpathBuffer = realpathSync(transcript, { encoding: 'buffer' });
+check(Buffer.isBuffer(realpathBuffer) && realpathBuffer.toString() === transcript, 'realpathSync buffer');
+check(realpathSync.native(transcript) === transcript, 'realpathSync native path');
+const nativeBuffer = realpathSync.native(transcript, { encoding: 'buffer' });
+check(Buffer.isBuffer(nativeBuffer) && nativeBuffer.toString() === transcript, 'realpathSync native buffer');
+check(await realpath(transcript) === transcript, 'promise realpath path');
+check(Buffer.isBuffer(await realpath(transcript, { encoding: 'buffer' })), 'promise realpath buffer');
+
+const accessFailures = [];
+for (const mode of [cjsFs.constants.W_OK, cjsFs.constants.X_OK]) {
+  try {
+    accessSync(transcript, mode);
+    accessFailures.push('sync');
+  } catch (error) {
+    if (error.code !== 'EACCES') accessFailures.push('sync-code');
+  }
+  try {
+    await access(transcript, mode);
+    accessFailures.push('promise');
+  } catch (error) {
+    if (error.code !== 'EACCES') accessFailures.push('promise-code');
+  }
+}
+check(accessFailures.length === 0, 'access rejects write and execute');
+
+const readHandle = await open(transcript, 'r');
+const allBuffer = Buffer.alloc(bytes.length);
+const allRead = await readHandle.read(allBuffer, 0, bytes.length, -1);
+check(allRead.bytesRead === bytes.length, 'cursor read full file');
+const eofRead = await readHandle.read(Buffer.alloc(8), 0, 8, -1);
+check(eofRead.bytesRead === 0, 'cursor read at eof');
+const eofBigIntRead = await readHandle.read(Buffer.alloc(8), 0, 8, -1n);
+check(eofBigIntRead.bytesRead === 0, 'bigint cursor read at eof');
+for (const position of [NaN, -2]) {
+  let rejected = false;
+  try {
+    await readHandle.read(Buffer.alloc(4), 0, 1, position);
+  } catch (error) {
+    rejected = error.code === 'ERR_OUT_OF_RANGE';
+  }
+  check(rejected, `invalid read position ${position}`);
+}
+for (const position of [bytes.length + 1, BigInt(bytes.length) + 1n]) {
+  const eofPositionRead = await readHandle.read(Buffer.alloc(4), 0, 1, position);
+  check(eofPositionRead.bytesRead === 0, `past-end read position ${position}`);
+}
+await readHandle.close();
+const cursorHandle = await open(transcript, 'r');
+check(await cursorHandle.readFile('utf8') === esmText, 'consecutive readFile first');
+check(await cursorHandle.readFile('utf8') === '', 'consecutive readFile second');
+await cursorHandle.close();
+const defaultsHandle = await open(transcript, 'r');
+const defaultsBuffer = Buffer.alloc(4);
+const defaultsRead = await defaultsHandle.read(defaultsBuffer, null, null, null);
+check(defaultsRead.bytesRead === 4 && defaultsBuffer.equals(bytes.subarray(0, 4)), 'null read defaults');
+await defaultsHandle.close();
+
+let cbCalls = 0;
+const onCallbackThrow = () => {};
+process.on('uncaughtException', onCallbackThrow);
+cjsFs.readFile(transcript, 'utf8', () => {
+  cbCalls += 1;
+  throw new Error('callback-boom');
+});
+await new Promise((resolve) => setTimeout(resolve, 60));
+process.off('uncaughtException', onCallbackThrow);
+check(cbCalls === 1, 'callback invoked once on thrown user error');
+
+const handle = await open(transcript, 'r');
+const handleStats = await handle.stat();
+check(handleStats.isFile() && handleStats.size === primaryStats.size, 'virtual FileHandle stat');
+const positionalBuffer = Buffer.alloc(16);
+const positionalRead = await handle.read(positionalBuffer, 0, 16, 0);
+check(positionalRead.bytesRead === 16 && positionalBuffer.equals(bytes.subarray(0, 16)), 'virtual FileHandle positional read');
+const objectBuffer = Buffer.alloc(8);
+const objectRead = await handle.read({ buffer: objectBuffer, offset: 0, length: 8, position: 1 });
+check(objectRead.bytesRead === 8 && objectBuffer.equals(bytes.subarray(1, 9)), 'virtual FileHandle object read');
+const defaultRead = await handle.read({ offset: 0, length: 4, position: 0 });
+check(defaultRead.bytesRead === 4 && defaultRead.buffer.length === 16384 && defaultRead.buffer.subarray(0, 4).equals(bytes.subarray(0, 4)), 'virtual FileHandle default buffer read');
+const bareHandle = await open(transcript, 'r');
+const bareRead = await bareHandle.read();
+const bareLength = Math.min(bytes.length, 16384);
+check(bareRead.bytesRead === bareLength && bareRead.buffer.length === 16384 && bareRead.buffer.subarray(0, bareLength).equals(bytes.subarray(0, bareLength)), 'virtual FileHandle bare read');
+await bareHandle.close();
+check(await handle.readFile('utf8') === esmText, 'virtual FileHandle readFile');
+await handle.close();
+
+const lines = esmText.trim().split('\n').map((line) => JSON.parse(line));
+const assistant = lines.filter((line) => line.type === 'assistant');
+check(assistant.length === 2, 'two assistant usage lines');
+check(lines.at(-1).type === 'summary' && lines.at(-1).summary === 'Fixture session', 'summary line');
+const usageSum = (field) => assistant.reduce((sum, line) => sum + (line.message.usage[field] || 0), 0);
+check(usageSum('input_tokens') === Number(process.env.TEST_EXPECT_INPUT), 'cumulative input tokens');
+check(usageSum('output_tokens') === Number(process.env.TEST_EXPECT_OUTPUT), 'cumulative output tokens');
+check(usageSum('cache_read_input_tokens') === Number(process.env.TEST_EXPECT_CACHED), 'cumulative cached tokens');
+check(usageSum('cache_creation_input_tokens') === 0, 'cache creation stays zero');
+const latest = assistant.at(-1);
+check(latest.sessionId === input.session_id, 'latest session id');
+check(latest.cwd === input.cwd, 'latest cwd');
+check(latest.message.id === 'agy-msg-1' && latest.requestId === 'agy-req-1', 'latest ids');
+check(latest.message.stop_reason === 'end_turn', 'latest stop reason');
+check(latest.message.usage.input_tokens === Number(process.env.TEST_LATEST_INPUT), 'latest input tokens');
+check(latest.message.usage.output_tokens === Number(process.env.TEST_LATEST_OUTPUT), 'latest output tokens');
+check(latest.message.usage.cache_read_input_tokens === 0, 'latest cache read tokens');
+check(latest.costUSD === 0.42, 'latest costUSD');
+check(assistant[0].costUSD === 0.0, 'prior line has zero upstream costUSD');
+check(assistant.every((line) => line.timestamp.endsWith('Z') && !Number.isNaN(Date.parse(line.timestamp))), 'ISO timestamps');
+
+if (failures.length > 0) {
+  console.error(failures.join('\n'));
+  process.exit(1);
+}
+console.log(JSON.stringify({ ok: true, lines: lines.length, ino: primaryStats.ino, dirIno: statSync(projectDir).ino }));
+"##,
+    )
+    .unwrap();
+    let real_script = probe_root.path().join("probe-real.mjs");
+    fs::write(
+        &real_script,
+        r##"import { readFileSync, readdirSync } from 'node:fs';
+let inputText = '';
+for await (const chunk of process.stdin) inputText += chunk;
+const input = JSON.parse(inputText);
+const text = readFileSync(input.transcript_path, 'utf8');
+const matches = readdirSync(process.env.TEST_PROJECTS_ROOT, { withFileTypes: true, recursive: true })
+  .filter((entry) => entry.name === process.env.TEST_SESSION_FILE);
+const parent = matches[0] && (matches[0].parentPath || matches[0].path);
+if (!text.includes('"type":"real"') || matches.length !== 1 || parent !== process.env.TEST_PROJECT_DIR) {
+  console.error('real transcript was masked or duplicated');
+  process.exit(1);
+}
+console.log(JSON.stringify({ ok: true, real: true }));
+"##,
+    )
+    .unwrap();
+    let legacy_dirent_script = probe_root.path().join("legacy-dirent.mjs");
+    fs::write(
+        &legacy_dirent_script,
+        r##"import fs from 'node:fs';
+const original = fs.readdirSync;
+fs.readdirSync = function (...args) {
+  const entries = original.apply(this, args);
+  if (args[1]?.recursive && args[1]?.withFileTypes) {
+    for (const entry of entries) {
+      const parent = entry.parentPath || entry.path;
+      Object.defineProperties(entry, {
+        parentPath: { value: undefined, configurable: true },
+        path: { value: parent, configurable: true },
+      });
+    }
+  }
+  return entries;
+};
+"##,
+    )
+    .unwrap();
+    let ino_script = probe_root.path().join("probe-ino.mjs");
+    fs::write(
+        &ino_script,
+        r##"import { statSync } from 'node:fs';
+let inputText = '';
+for await (const chunk of process.stdin) inputText += chunk;
+const input = JSON.parse(inputText);
+console.log(JSON.stringify({ ino: statSync(input.transcript_path).ino }));
+"##,
+    )
+    .unwrap();
+
+    let alias_script = probe_root.path().join("probe-alias.mjs");
+    fs::write(
+        &alias_script,
+        r##"import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import path from 'node:path';
+let inputText = '';
+for await (const chunk of process.stdin) inputText += chunk;
+const input = JSON.parse(inputText);
+const failures = [];
+const check = (condition, label) => {
+  if (!condition) failures.push(label);
+};
+const link = process.env.TEST_SYMLINK_ROOT;
+const transcript = input.transcript_path;
+const sessionFile = path.basename(transcript);
+const slug = path.basename(path.dirname(transcript));
+const canonicalRoot = realpathSync(link);
+const canonicalProjects = path.join(canonicalRoot, 'projects');
+const canonicalProject = path.join(canonicalProjects, slug);
+const canonicalTranscript = path.join(canonicalProject, sessionFile);
+check(canonicalRoot !== link, 'symlinked root resolves to a distinct canonical path');
+check(transcript === path.join(link, 'projects', slug, sessionFile), 'transcript keeps the symlinked root');
+check(realpathSync(transcript) === transcript, 'realpathSync keeps the symlinked transcript');
+check(existsSync(canonicalTranscript), 'existsSync through canonical alias');
+check(statSync(canonicalTranscript).isFile(), 'statSync through canonical alias');
+check(realpathSync(canonicalTranscript) === canonicalTranscript, 'realpathSync through canonical alias');
+check(readdirSync(canonicalProject).includes(sessionFile), 'readdirSync through canonical alias');
+check(readdirSync(canonicalProjects, { recursive: true }).map(String).some((name) => name.endsWith(path.join(slug, sessionFile))), 'recursive readdirSync through canonical alias');
+const text = readFileSync(canonicalTranscript, 'utf8');
+check(text === readFileSync(transcript, 'utf8') && text.includes('agy-req-1'), 'readFileSync through canonical alias');
+if (failures.length > 0) {
+  console.error(failures.join('\n'));
+  process.exit(1);
+}
+console.log(JSON.stringify({ ok: true }));
+"##,
+    )
+    .unwrap();
+    let alias_target = fixture.home.join("claude-alias-target");
+    fs::create_dir_all(&alias_target).unwrap();
+    let alias_link = fixture.home.join("claude-alias-link");
+    symlink(&alias_target, &alias_link).unwrap();
+    let config_entries = format!(
+        "{},{}",
+        config_root.to_string_lossy(),
+        claude_home.to_string_lossy()
+    );
+    let node_command = |node: &Path, script: &Path| {
+        let mut command = fixture.base_command();
+        command
+            .arg("--")
+            .arg(node)
+            .arg(script)
+            .env("CLAUDE_CONFIG_DIR", &config_entries)
+            .env("TEST_PROJECT_DIR", &project_dir)
+            .env("TEST_PROJECTS_ROOT", &projects_root)
+            .env("TEST_HOME_TRANSCRIPT", &home_transcript)
+            .env("TEST_REAL_FILE", &real_file)
+            .env("TEST_SESSION_FILE", "fixture-session.jsonl")
+            .env("TEST_SLUG", slug)
+            .env("TEST_EXPECT_INPUT", "420100")
+            .env("TEST_EXPECT_OUTPUT", "200")
+            .env("TEST_EXPECT_CACHED", "900")
+            .env("TEST_LATEST_INPUT", "420000")
+            .env("TEST_LATEST_OUTPUT", "100");
+        command
+    };
+    let node_runtimes: Vec<PathBuf> = node_candidates()
+        .into_iter()
+        .filter(|node| node_supports_import(node))
+        .collect();
+    if node_runtimes.is_empty() {
+        eprintln!("skipping: node >= 18.18 not available");
+        return;
+    }
+    for node in &node_runtimes {
+        let output = run_command(node_command(node, &script), &input);
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(!stdout.trim().is_empty(), "node probe produced no stdout");
+        let summary: Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(summary["ok"], json!(true));
+        assert_eq!(summary["lines"], json!(3));
+        assert!(summary["ino"].as_u64().unwrap() > 0);
+        assert_ne!(summary["dirIno"], summary["ino"]);
+        assert!(!transcript.exists());
+        assert!(!claude_home.exists());
+
+        let mut alias_command = fixture.base_command();
+        alias_command
+            .arg("--")
+            .arg(node)
+            .arg(&alias_script)
+            .env("CLAUDE_CONFIG_DIR", &alias_link)
+            .env("TEST_SYMLINK_ROOT", &alias_link);
+        let output = run_command(alias_command, &input);
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let alias_summary: Value =
+            serde_json::from_str(String::from_utf8(output.stdout).unwrap().trim()).unwrap();
+        assert_eq!(alias_summary["ok"], json!(true));
+
+        let stable_output = run_command(node_command(node, &ino_script), &input);
+        assert!(stable_output.status.success());
+        assert!(stable_output.stderr.is_empty());
+        let stable_summary: Value =
+            serde_json::from_str(String::from_utf8(stable_output.stdout).unwrap().trim()).unwrap();
+        assert_eq!(stable_summary["ino"], summary["ino"]);
+
+        let conn = Connection::open(fixture.conversations.join("fixture-session.db")).unwrap();
+        conn.execute(
+            "UPDATE steps SET metadata = ?1 WHERE idx = 1",
+            params![encode_step(fixture.now_ms - 29_999, 100, 900, 100, false)],
+        )
+        .unwrap();
+        drop(conn);
+        let changed_output = run_command(node_command(node, &ino_script), &input);
+        assert!(changed_output.status.success());
+        assert!(changed_output.stderr.is_empty());
+        let changed_summary: Value =
+            serde_json::from_str(String::from_utf8(changed_output.stdout).unwrap().trim()).unwrap();
+        assert_ne!(changed_summary["ino"], summary["ino"]);
+
+        let conn = Connection::open(fixture.conversations.join("fixture-session.db")).unwrap();
+        conn.execute(
+            "UPDATE steps SET metadata = ?1 WHERE idx = 1",
+            params![encode_step(fixture.now_ms - 30_000, 100, 900, 100, false)],
+        )
+        .unwrap();
+        drop(conn);
+
+        fs::write(&transcript, "{\"type\":\"real\"}\n").unwrap();
+        for legacy_dirents in [false, true] {
+            let mut command = node_command(node, &real_script);
+            if legacy_dirents {
+                command.env(
+                    "NODE_OPTIONS",
+                    format!("--import=\"{}\"", legacy_dirent_script.display()),
+                );
+            }
+            let output = run_command(command, &input);
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let summary: Value = serde_json::from_str(stdout.trim()).unwrap();
+            assert_eq!(summary["ok"], json!(true));
+            assert_eq!(summary["real"], json!(true));
+        }
+        assert!(!claude_home.exists());
+        fs::remove_file(&transcript).unwrap();
+    }
+}
+
 mod ccline_integration {
     use super::*;
 
@@ -2245,7 +3559,6 @@ mod ccline_integration {
 
     fn render_with_ccline(fixture: &Fixture, input: &Value) -> String {
         let ccline = ccline_available().expect("CCLINE_TEST_BIN");
-        fs::create_dir_all(&fixture.ccline).unwrap();
         let executable = format!("ccline{}", std::env::consts::EXE_SUFFIX);
         fs::copy(ccline, fixture.ccline.join(&executable)).unwrap();
         fs::write(
@@ -2314,8 +3627,8 @@ left = [
             &conn,
             1,
             &encode_gen_metadata(
-                Some(131_072),
-                Some(512_000),
+                131_072,
+                512_000,
                 &[
                     (Some(1), 10_000),
                     (Some(2), 12_000),

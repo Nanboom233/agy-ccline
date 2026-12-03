@@ -3,7 +3,7 @@ use rusqlite::blob::Blob;
 use rusqlite::{Connection, DatabaseName, ErrorCode, OpenFlags, Result};
 use std::fs;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 const BREAKDOWN_INLINE_LIMIT: i64 = 2_097_152;
@@ -368,13 +368,15 @@ pub(crate) fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
 /// a non-busy error only when an initially empty `-wal` still reads empty.
 pub(crate) fn fold_session_steps<T>(
     path: &Path,
-    wal_path: &Path,
     read_breakdown: bool,
     init: impl Fn(i64) -> T,
     mut fold: impl FnMut(&mut T, Step),
 ) -> Result<Option<(T, Option<ContextBreakdown>)>> {
     let db_metadata = inspect_file(path)?;
-    let wal_metadata = inspect_file(wal_path)?;
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    let wal_metadata = inspect_file(&wal_path)?;
     if db_metadata.is_none() && wal_metadata.is_none() {
         return Ok(None);
     }
@@ -445,7 +447,7 @@ pub(crate) fn fold_session_steps<T>(
                 .is_some_and(|metadata| metadata.len() == 0)
                 && !is_sqlite_busy(&error) =>
         {
-            let mut wal = fs::File::open(wal_path)
+            let mut wal = fs::File::open(&wal_path)
                 .map_err(|_| rusqlite::Error::InvalidPath(wal_path.to_path_buf()))?;
             let mut byte = [0];
             match wal.read(&mut byte) {

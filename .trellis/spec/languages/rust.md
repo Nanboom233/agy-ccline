@@ -5,26 +5,29 @@ These rules apply to the `agy-ccline` binary crate and its integration tests.
 ## Crate and Module Layout
 
 Keep this repository as one binary crate with no `src/lib.rs` and no `unsafe` code.
-Split production code into four modules by responsibility:
+Group production code into modules by responsibility:
 
-- `src/main.rs`: CLI validation, stdin JSON transforms, bridge writes, child process execution, and `crate::write_json_atomic`.
+- `src/main.rs`: CLI validation, stdin JSON transforms, bridge writes, guarded child execution, and shared file and process helpers.
 - `src/git.rs`: synchronous `.git` and worktree parsing plus asynchronous GitHub and GitLab pull-request caching.
 - `src/db.rs`: read-only SQLite access, protobuf step metadata decoding, and `gen_metadata` context-breakdown scanning.
-- `src/metrics.rs`: session token, speed, API duration, and cache-miss calculations.
+- `src/metrics.rs`: session token, speed, API duration, cache-miss, and model-cost calculations.
+- `src/hook.rs`: zero-file virtual Claude transcript payload preparation and embedded Node.js read-only overlay preload.
 
-Keep module imports one way: `main` imports `db`, `metrics`, and `git`; `metrics` imports `db`; and `git` imports only `crate::write_json_atomic` from `src/main.rs` instead of a separate utility module.
+Keep sibling modules free of cyclic dependencies.
+`metrics` imports `db`, `git` reuses shared file and process helpers from `crate`, and `hook` imports no crate module.
 Keep the test helper binary in `tests/support/stub.rs`.
 Retain `#[allow(dead_code)] #[path = "support/stub.rs"] mod stub;` in `tests/statusline.rs` so `clippy` and `cargo doc` check it.
 
 ## Dependencies and Build Profiles
 
 Use `serde_json` and `rusqlite` only unless a task approves another crate.
+Set `rust-version = "1.89"` in `Cargo.toml`.
 Use system SQLite with `features = ["blob"]` on macOS and `features = ["bundled", "blob"]` on Windows and Linux.
 Keep the release profile optimized for size (`opt-level = "s"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`).
 
 ## SQLite and Runtime State
 
-Open session databases read-only without writes or sidecar files.
+Open session databases read-only without changing rows or writing wrapper files. In WAL mode, SQLite may create a missing `-shm` index.
 Use `?immutable=1` on the initial open only when no `-wal` file exists.
 Retry with `?immutable=1` only after a non-busy error when the `-wal` file was empty at inspection and still reads empty.
 Never open an active WAL database with `?immutable=1` when another process can write and truncate it.
@@ -40,22 +43,24 @@ Keep runtime directories under fixed owners:
 - Pull-request cache: `<temp_dir>/agy-ccline/pr/<user_hash>/`
 
 Never write wrapper cache files into `~/.claude/ccline/state/` or `~/.cache/`.
+Do not write virtual Claude transcript hook files to disk.
+Pass them in memory through `NODE_OPTIONS` and `AGY_CLAUDE_HOOK_PAYLOAD`.
 
 ## Comments and Documentation
 
 Comments serve the code only: explain current behavior and constraints, and never record design decisions, rejected alternatives, review residue, or history.
-Do not add formatting, headings, or sections for formatting's sake.
+Do not add decorative formatting, headings, or sections.
 
-Use `//!` at the top of `src/main.rs` and each module file (`src/git.rs`, `src/db.rs`, `src/metrics.rs`) to describe crate or module scope.
+Use `//!` at the top of `src/main.rs` and each module file (`src/git.rs`, `src/db.rs`, `src/metrics.rs`, `src/hook.rs`) to describe crate or module scope.
 Use `///` immediately before types, fields, variants, constants, and non-obvious items or cross-module entry points.
-Prefer `//!` and `///` over `#[doc = "..."]`; use `#[doc = ...]` only for macro-generated docs or `include_str!`.
-Use `//` inside function bodies only for non-obvious invariants; do not attach `///` to trivial private helpers or narrate obvious code and tests.
+Prefer `//!` and `///` over `#[doc = "..."]`. Use `#[doc = ...]` only for macro docs or `include_str!`.
+Use `//` inside function bodies only for non-obvious invariants. Do not put `///` on trivial private helpers or narrate obvious code.
 
 Start each doc comment with one short summary sentence before the first blank doc line.
 `rustdoc` reuses all text before that blank line in module overviews and search results.
 Keep simple items to that single sentence, and insert a blank doc line (`///` or `//!`) before any detail paragraph or section.
 Do not restate parameter or return types that Rust signatures already show.
-Add `# Errors`, `# Panics`, or `# Safety` only when applicable and non-obvious; never add empty sections or unnecessary `# Arguments` and `# Returns` blocks.
+Add `# Errors`, `# Panics`, or `# Safety` only when non-obvious. Never add empty sections or `# Arguments` and `# Returns` blocks.
 
 Write valid CommonMark with `rustdoc` extensions (tables, footnotes, strikethrough, and task lists).
 Close all HTML tags, escape unmatched backticks, and format URLs as Markdown links or `<url>` automatic links.
@@ -68,7 +73,7 @@ Link related items in scope with intra-doc syntax (``[`Item`]``, ``[`crate::modu
 Disambiguate colliding namespaces with item-kind prefixes (`struct@Foo`, `fn@Foo`, `mod@Foo`, `const@Foo`, `macro@Foo`) or call and macro suffixes (`Foo()`, `Foo!()`).
 Remove redundant explicit targets such as ``[`usize`](usize)``, and do not link from `pub` item docs to private items (`private_intra_doc_links`).
 Keep internal helpers private or `pub(crate)`, and apply `#[doc(hidden)]` only to items that must remain `pub` without appearing in docs.
-On `pub use` re-exports, use `#[doc(inline)]` or `#[doc(no_inline)]` only when default inlining does not match the intended module view; re-export links resolve in the scope where each comment is written.
+Use `#[doc(inline)]` or `#[doc(no_inline)]` on `pub use` only when default inlining fails. Re-export links resolve in the source comment scope.
 
 Document only genuinely non-obvious facts:
 

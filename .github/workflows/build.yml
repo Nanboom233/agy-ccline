@@ -104,6 +104,9 @@ jobs:
           fi
           rustup target add "$TARGET"
           if [[ "$NATIVE_TEST" == true ]]; then
+            rustup component add rustfmt clippy
+            cargo fmt --check
+            cargo clippy --target "$TARGET" --all-targets -- -D warnings
             env -u CCLINE_TEST_BIN cargo test --test statusline
           fi
           cargo build --release --locked --target "$TARGET"
@@ -134,10 +137,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           assets=(dist/agy-ccline-*)
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --cleanup-tag --yes 2>/dev/null || true
-            gh release create "$TAG" "${assets[@]}" -R "$GITHUB_REPOSITORY" --target "$SOURCE_SHA" --title "agy-ccline $TAG" --generate-notes
+          if [[ ! -e "${assets[0]}" ]]; then
+            echo "No release assets found under dist." >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            gh release create "$TAG" "${assets[@]}" --repo "${GITHUB_REPOSITORY}" --target "$SOURCE_SHA" --title "agy-ccline $TAG" --generate-notes
           elif [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes 2>/dev/null || true
-            gh release create "$TAG" "${assets[@]}" -R "$GITHUB_REPOSITORY" --verify-tag --title "agy-ccline $TAG" --generate-notes
+            gh release create "$TAG" "${assets[@]}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "agy-ccline $TAG" --generate-notes
           fi

@@ -24,15 +24,17 @@
 
 ### 项目补充的信息与来源
 
-| 补充内容                                                                                              | 来源与途径                                                                                                                                                                 |
-| ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `version`（`"2.1.295"`）、`COLUMNS` 环境变量                                                          | 写入兼容 Claude Code 的版本号；按输入 `terminal_width` 设给子进程                                                                                                          |
-| `effort.level`、`session_name`、`cost.total_cost_usd`、`context_window.total_input_tokens`            | 从 `agy` 原生 JSON 映射（`model.effort` 并裁剪 `display_name` 末尾重复档位、`conversation_title`、`cost.total_usd`、`used_percentage × context_window_size`）              |
-| `rate_limits.{five_hour, seven_day}`                                                                  | 从 `agy` 原生 `quota`（`gemini-5h`/`3p-5h`、`gemini-weekly`/`3p-weekly`）换算已用比例与重置时间                                                                            |
-| `prompt_cache`、`cost.total_api_duration_ms`、`output_style.name`（会话累计消耗）                     | 只读流式读取 `~/.gemini/antigravity-cli/conversations/<session_id>.db`（SQLite）计算；`output_style.name` 在无库数据时改用 `context_window` 推算                           |
-| `workspace.{git_worktree, repo}`、顶层 `worktree.*`                                                   | 前台直接读本地 `.git`、`config`、`HEAD` 与 worktree 文件（不启动 `git` 进程）                                                                                              |
-| `pr.{number, url, review_state, kind}`                                                                | 按 `.git` 分支状态触发后台进程调用本机 `gh` / `glab`，结果缓存于 `<系统临时目录>/agy-ccline/pr/<user_hash>/`                                                               |
-| `ccline` 桥接文件（仅在目标 `ccline` 目录已存在时启用：非空 `$CCLINE_HOME`，否则 `~/.claude/ccline`） | 写入 `<ccline_home>/bridge/<session_key>.json`，提供 `turn`（TTFT、吐字速度）及来自 `gen_metadata` 的真实上下文分类与压缩阈值（无 `gen_metadata` 时改用 `context_window`） |
+| 补充内容                                                                                                                         | 来源与途径                                                                                                                                                    |
+| -------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`（`"2.1.295"`）、`COLUMNS`                                                                                              | 兼容 Claude Code 的版本号；从 `terminal_width` 提取                                                                                                           |
+| `effort.level`、`session_name`、`cwd` ↔ `workspace.current_dir`、`context_window.{total_input_tokens, remaining_percentage}`     | 从 session JSON 映射与互补（`model.effort` + 裁剪 `display_name` 末尾重复档位、`conversation_title`、目录双向补齐、`used_percentage` 换算）                   |
+| `cost.total_cost_usd`                                                                                                            | 优先映射上游 `cost.total_usd`；按内置官方单价结合 `.db` 或上下文用量估算                                                                                      |
+| `rate_limits.{five_hour, seven_day}`                                                                                             | 从 session JSON `quota`（`gemini-5h`/`3p-5h`、`gemini-weekly`/`3p-weekly`）换算已用比例与重置时间                                                             |
+| `context_window.current_usage`、`exceeds_200k_tokens`、`prompt_cache`、`cost.total_api_duration_ms`、`output_style.name`（累计） | 只读流式读取 `~/.gemini/antigravity-cli/conversations/<session_id>.db`；无库数据时 `current_usage`、`exceeds_200k_tokens`、`output_style.name` 改由上下文推算 |
+| `workspace.{git_worktree, repo}`、顶层 `worktree.*`                                                                              | 读本地 `.git`、`config`、`HEAD` 与 worktree 文件                                                                                                              |
+| `pr.{number, url, review_state, kind}`                                                                                           | 按 `.git` 状态在后台异步调用本机 `gh` / `glab` 查询并缓存                                                                                                     |
+| `ccline` 桥接文件（仅在目标 `ccline` 目录已存在时启用）                                                                          | 写入 `<ccline_home>/bridge/<session_key>.json`（支持 `CCLINE_HOME`），提供 `turn`（模型名、TTFT、吐字速度）及来自 `gen_metadata` 的真实上下文分类与压缩阈值   |
+| `transcript_path` 与 Node 虚拟 `.claude` 会话记录                                                                                | 通过 `NODE_OPTIONS`（`--import=data:`）在内存中提供只读虚拟Claude Code会话文件                                                                                |
 
 ## Build
 
@@ -43,3 +45,7 @@ cargo build --release
 ## LICENSE
 
 [MIT License](LICENSE)
+
+## Credits
+
+[LINUX DO - 新的理想型社区](https://linux.do)

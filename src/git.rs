@@ -3,20 +3,17 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 
 pub(crate) struct GitMetadata {
-    checkout_root: PathBuf,
-    branch: Option<String>,
+    pub(crate) checkout_root: PathBuf,
+    pub(crate) branch: Option<String>,
     pub(crate) worktree: Option<WorktreeInfo>,
-    /// `(host, owner, name)` from `origin`; `owner` retains GitLab subgroup segments.
+    /// `(host, owner, name)` from `origin`. The `owner` retains GitLab subgroup segments.
     pub(crate) repo: Option<(String, String, String)>,
     gitdir: PathBuf,
     commondir: PathBuf,
@@ -24,15 +21,8 @@ pub(crate) struct GitMetadata {
 
 pub(crate) struct WorktreeInfo {
     pub(crate) name: String,
-    pub(crate) path: PathBuf,
-    pub(crate) branch: Option<String>,
     pub(crate) original_cwd: Option<PathBuf>,
     pub(crate) original_branch: Option<String>,
-}
-
-struct BranchState {
-    git_token: u64,
-    has_remote_branch: bool,
 }
 
 fn read_line(path: &Path) -> Option<String> {
@@ -193,7 +183,7 @@ fn unquote_value(raw: &str) -> String {
 
 fn parse_remote_url(url: &str) -> Option<(String, String, String)> {
     let url = url.trim();
-    if url.is_empty() || url.starts_with("file://") || url.contains(['[', ']']) {
+    if url.is_empty() || url.contains(['[', ']']) {
         return None;
     }
     let (host, path) = if let Some(scheme_at) = url.find("://") {
@@ -223,12 +213,9 @@ fn parse_remote_url(url: &str) -> Option<(String, String, String)> {
             return None;
         }
         let host = head.rsplit('@').next()?;
-        if host.is_empty() {
-            return None;
-        }
         (host, &url[colon + 1..])
     };
-    if host.is_empty() || host.contains(':') {
+    if host.is_empty() {
         return None;
     }
     let path = path.trim_end_matches('/');
@@ -333,8 +320,6 @@ pub(crate) fn read_workspace_metadata(start_dir: &Path) -> Option<GitMetadata> {
         let (original_cwd, original_branch) = original.unwrap_or((None, None));
         WorktreeInfo {
             name: id.clone(),
-            path: layout.checkout_root.clone(),
-            branch: branch.clone(),
             original_cwd,
             original_branch,
         }
@@ -352,7 +337,7 @@ pub(crate) fn read_workspace_metadata(start_dir: &Path) -> Option<GitMetadata> {
     })
 }
 
-fn read_branch_state(gitdir: &Path, commondir: &Path, branch: &str) -> Option<BranchState> {
+fn read_branch_state(gitdir: &Path, commondir: &Path, branch: &str) -> Option<u64> {
     let packed_bytes = match fs::read(commondir.join("packed-refs")) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -408,25 +393,17 @@ fn read_branch_state(gitdir: &Path, commondir: &Path, branch: &str) -> Option<Br
         token = fnv1a_with(&sec.to_le_bytes(), token);
         token = fnv1a_with(&nanos.to_le_bytes(), token);
     }
-    Some(BranchState {
-        git_token: token,
-        has_remote_branch: !remotes.is_empty(),
-    })
+    Some(token)
 }
 
 fn user_hash(home: Option<&Path>) -> String {
-    let hash = home
-        .map(|path| fnv1a_with(path.as_os_str().as_encoded_bytes(), FNV_OFFSET))
-        .or_else(|| {
-            ["USER", "USERNAME"].into_iter().find_map(|key| {
-                let value = std::env::var_os(key)?;
-                (!value.is_empty()).then(|| fnv1a_with(value.as_encoded_bytes(), FNV_OFFSET))
-            })
-        });
-    match hash {
-        Some(hash) => format!("{hash:016x}"),
-        None => "default".to_owned(),
-    }
+    let Some(home) = home else {
+        return "default".to_owned();
+    };
+    format!(
+        "{:016x}",
+        fnv1a_with(home.as_os_str().as_encoded_bytes(), FNV_OFFSET)
+    )
 }
 
 fn is_valid_dir(meta: &fs::Metadata, mode: u32) -> bool {
@@ -646,28 +623,26 @@ pub(crate) fn resolve_pr(git_meta: &GitMetadata, home: Option<&Path>, now: u64) 
     let record = read_record(&cache_path, &identity);
     let refresh = needs_refresh(record.as_ref(), now, || {
         read_branch_state(&git_meta.gitdir, &git_meta.commondir, identity.branch)
-            .map(|state| state.git_token)
     });
     if refresh {
         if let Some(probe) = open_lock(&cache_dir, &key) {
             if probe.try_lock().is_ok() {
                 drop(probe);
-                spawn_worker(&cache_dir, git_meta, &identity);
+                spawn_worker(&cache_dir, &git_meta.checkout_root);
             }
         }
     }
     record.filter(|r| r.state == "open").and_then(|r| r.pr)
 }
 
-fn spawn_worker(cache_dir: &Path, git_meta: &GitMetadata, identity: &Identity) {
+fn spawn_worker(cache_dir: &Path, checkout_root: &Path) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
     let mut command = Command::new(exe);
     command
         .arg(cache_dir.as_os_str())
-        .arg(git_meta.checkout_root.as_os_str())
-        .arg(identity.branch)
+        .arg(checkout_root.as_os_str())
         .env("AGY_CCLINE_PR_WORKER", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -701,49 +676,36 @@ fn run_cli(command: &mut Command, capture_output: bool) -> Result<CliOutput, std
         command.stdout(Stdio::null());
         command.stderr(Stdio::null());
     }
-    command.env_remove("AGY_CCLINE_PR_WORKER");
-    command.env("NO_COLOR", "1");
-    command.env("GH_PROMPT_DISABLED", "1");
-    command.env("GH_NO_UPDATE_NOTIFIER", "1");
-    command.env("GLAB_CHECK_UPDATE", "false");
+    command
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("GH_NO_UPDATE_NOTIFIER", "1")
+        .env("GLAB_CHECK_UPDATE", "false");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command.spawn()?;
+    let stdout_capture = child
+        .stdout
+        .take()
+        .map(|pipe| crate::spawn_pipe_capture(pipe, 65_536));
+    let stderr_capture = child
+        .stderr
+        .take()
+        .map(|pipe| crate::spawn_pipe_capture(pipe, 65_536));
 
-    let (out_rx, err_rx) = if capture_output {
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let (out_tx, out_rx) = mpsc::sync_channel(1);
-        let (err_tx, err_rx) = mpsc::sync_channel(1);
-        thread::spawn(move || capture_pipe(stdout, out_tx));
-        thread::spawn(move || capture_pipe(stderr, err_tx));
-        (Some(out_rx), Some(err_rx))
-    } else {
-        (None, None)
-    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = crate::wait_child_until(&mut child, deadline)
+        .ok()
+        .flatten()
+        .map(|status| status.code().unwrap_or(-1));
 
-    let start = Instant::now();
-    let deadline = start + Duration::from_secs(10);
-    let mut poll_ms = 1;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status.code().unwrap_or(-1)),
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                thread::sleep(Duration::from_millis(poll_ms).min(remaining));
-                poll_ms = (poll_ms * 2).min(25);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
+    if status.is_none() {
+        crate::terminate_process_tree(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
@@ -755,17 +717,18 @@ fn run_cli(command: &mut Command, capture_output: bool) -> Result<CliOutput, std
         });
     }
     let mut missing_eof = false;
-    if let (Some(out_rx), Some(err_rx)) = (out_rx, err_rx) {
-        let drain_budget =
-            Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now()));
-        let drain_deadline = Instant::now() + drain_budget;
-        for (rx, buffer) in [(out_rx, &mut stdout), (err_rx, &mut stderr)] {
-            let remaining = drain_deadline.saturating_duration_since(Instant::now());
-            match rx.recv_timeout(remaining) {
-                Ok(bytes) => *buffer = bytes,
-                Err(mpsc::RecvTimeoutError::Timeout) => missing_eof = true,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {}
-            }
+    let drain_budget =
+        Duration::from_millis(200).min(deadline.saturating_duration_since(Instant::now()));
+    let drain_deadline = Instant::now() + drain_budget;
+    for (capture, buffer) in [(stdout_capture, &mut stdout), (stderr_capture, &mut stderr)] {
+        let Some(capture) = capture else {
+            continue;
+        };
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        let (bytes, eof) = capture.wait_eof_timeout(remaining);
+        *buffer = bytes;
+        if !eof {
+            missing_eof = true;
         }
     }
     Ok(CliOutput {
@@ -773,16 +736,6 @@ fn run_cli(command: &mut Command, capture_output: bool) -> Result<CliOutput, std
         stdout,
         stderr,
     })
-}
-
-fn capture_pipe(pipe: Option<impl Read>, tx: mpsc::SyncSender<Vec<u8>>) {
-    let Some(mut pipe) = pipe else {
-        return;
-    };
-    let mut buffer = Vec::new();
-    let _ = pipe.by_ref().take(65536).read_to_end(&mut buffer);
-    let _ = std::io::copy(&mut pipe, &mut std::io::sink());
-    let _ = tx.send(buffer);
 }
 
 fn precheck(provider: Provider, host: &str) -> bool {
@@ -800,17 +753,17 @@ fn precheck(provider: Provider, host: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn parse_github(status: i32, output: &CliOutput) -> (&'static str, Option<Value>) {
-    if status == 0 {
-        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&output.stdout) else {
+fn parse_github(output: &CliOutput) -> (&'static str, Option<Value>) {
+    if output.status == Some(0) {
+        let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&output.stdout) else {
             return ("error", None);
         };
-        let Some(state) = map.get("state").and_then(Value::as_str) else {
-            return ("error", None);
-        };
-        if state != "OPEN" {
+        let Some(first) = items.first() else {
             return ("none", None);
-        }
+        };
+        let Some(map) = first.as_object() else {
+            return ("error", None);
+        };
         let number = map.get("number").and_then(Value::as_u64).unwrap_or(0);
         let url = map.get("url").and_then(Value::as_str).unwrap_or("");
         if number == 0 || url.is_empty() {
@@ -830,18 +783,14 @@ fn parse_github(status: i32, output: &CliOutput) -> (&'static str, Option<Value>
             Some(json!({"number": number, "url": url, "review_state": review_state})),
         );
     }
-    if status == 4 {
+    if output.status == Some(4) {
         return ("unavailable", None);
-    }
-    let stderr_lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-    if status == 1 && stderr_lower.contains("no pull requests found") {
-        return ("none", None);
     }
     ("error", None)
 }
 
-fn parse_gitlab(status: i32, output: &CliOutput) -> (&'static str, Option<Value>) {
-    if status == 0 {
+fn parse_gitlab(output: &CliOutput) -> (&'static str, Option<Value>) {
+    if output.status == Some(0) {
         let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&output.stdout) else {
             return ("error", None);
         };
@@ -878,27 +827,21 @@ fn parse_gitlab(status: i32, output: &CliOutput) -> (&'static str, Option<Value>
     ("error", None)
 }
 
-/// Runs the detached PR lookup worker for `[cache_dir, checkout_root, branch]` after `argv[0]`.
-pub(crate) fn run_pr_worker_from_args(args: impl Iterator<Item = OsString>) {
-    let args: Vec<OsString> = args.skip(1).collect();
-    if args.len() != 3 {
+/// Runs the detached PR lookup worker for `[cache_dir, checkout_root]` after `argv[0]`.
+pub(crate) fn run_pr_worker() {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if args.len() != 2 {
         return;
     }
     let cache_dir = PathBuf::from(&args[0]);
     let checkout_root = PathBuf::from(&args[1]);
-    let branch = args[2].to_string_lossy().into_owned();
-    if branch.is_empty() {
-        return;
-    }
     let Some(pre_meta) = read_workspace_metadata(&checkout_root) else {
         return;
     };
     let Some(identity) = Identity::from_meta(&pre_meta) else {
         return;
     };
-    if identity.branch != branch {
-        return;
-    }
+    let branch = identity.branch;
     let key = identity.key();
     let Some(lock) = open_lock(&cache_dir, &key) else {
         return;
@@ -913,22 +856,21 @@ pub(crate) fn run_pr_worker_from_args(args: impl Iterator<Item = OsString>) {
         .unwrap_or(0);
     let cache_path = cache_dir.join(format!("{key}.json"));
     let record = read_record(&cache_path, &identity);
-    let mut pre_state = None;
+    let mut pre_token = None;
     let refresh = needs_refresh(record.as_ref(), now, || {
-        let state = read_branch_state(&pre_meta.gitdir, &pre_meta.commondir, &branch)?;
-        let token = state.git_token;
-        pre_state = Some(state);
+        let token = read_branch_state(&pre_meta.gitdir, &pre_meta.commondir, branch)?;
+        pre_token = Some(token);
         Some(token)
     });
     if !refresh {
         return;
     }
-    let Some(pre_state) =
-        pre_state.or_else(|| read_branch_state(&pre_meta.gitdir, &pre_meta.commondir, &branch))
+    let Some(pre_token) =
+        pre_token.or_else(|| read_branch_state(&pre_meta.gitdir, &pre_meta.commondir, branch))
     else {
         return;
     };
-    let publish = |git_token: u64, state: &str, refresh_at: u64, pr: Option<Value>| {
+    let publish = |state: &str, refresh_at: u64, pr: Option<Value>| {
         let value = json!({
             "v": 1,
             "provider": identity.provider.tag(),
@@ -936,7 +878,7 @@ pub(crate) fn run_pr_worker_from_args(args: impl Iterator<Item = OsString>) {
             "owner": identity.owner,
             "name": identity.name,
             "branch": identity.branch,
-            "git_token": git_token,
+            "git_token": pre_token,
             "state": state,
             "refresh_at": refresh_at,
             "pr": pr.unwrap_or(Value::Null),
@@ -944,25 +886,34 @@ pub(crate) fn run_pr_worker_from_args(args: impl Iterator<Item = OsString>) {
         let _ = crate::write_json_atomic(&cache_path, &value);
     };
     if !precheck(identity.provider, identity.host) {
-        publish(pre_state.git_token, "unavailable", now + 3600, None);
+        publish("unavailable", now.saturating_add(3600), None);
         return;
     }
+    let repo = format!("{}/{}/{}", identity.host, identity.owner, identity.name);
     let mut command = Command::new(identity.provider.cli());
     match identity.provider {
         Provider::GitHub => {
             command.args([
                 "pr",
-                "view",
+                "list",
+                "--repo",
+                repo.as_str(),
+                "--head",
+                branch,
+                "--limit",
+                "1",
                 "--json",
-                "number,url,state,isDraft,reviewDecision",
+                "number,url,isDraft,reviewDecision",
             ]);
         }
         Provider::GitLab => {
             command.args([
                 "mr",
                 "list",
+                "-R",
+                repo.as_str(),
                 "--source-branch",
-                &branch,
+                branch,
                 "--per-page",
                 "1",
                 "-F",
@@ -970,36 +921,33 @@ pub(crate) fn run_pr_worker_from_args(args: impl Iterator<Item = OsString>) {
             ]);
         }
     }
-    command.current_dir(&checkout_root);
     let output = run_cli(&mut command, true);
     let Some(post_meta) = read_workspace_metadata(&checkout_root) else {
         return;
     };
-    if post_meta.branch.as_deref() != Some(branch.as_str())
+    if post_meta.branch.as_deref() != Some(branch)
         || post_meta.repo.as_ref() != pre_meta.repo.as_ref()
     {
         return;
     }
-    let Some(post_state) = read_branch_state(&post_meta.gitdir, &post_meta.commondir, &branch)
+    let Some(post_token) = read_branch_state(&post_meta.gitdir, &post_meta.commondir, branch)
     else {
         return;
     };
-    if post_state.git_token != pre_state.git_token {
+    if post_token != pre_token {
         return;
     }
-    let (state, pr) = match output.ok().and_then(|out| out.status.map(|s| (s, out))) {
-        Some((status, output)) => match identity.provider {
-            Provider::GitHub => parse_github(status, &output),
-            Provider::GitLab => parse_gitlab(status, &output),
+    let (state, pr) = match output.ok().filter(|out| out.status.is_some()) {
+        Some(output) => match identity.provider {
+            Provider::GitHub => parse_github(&output),
+            Provider::GitLab => parse_gitlab(&output),
         },
         None => ("error", None),
     };
     let refresh_at = match state {
-        "open" => now + 300,
-        "none" if post_state.has_remote_branch => now + 300,
-        "none" => u64::MAX,
-        "unavailable" => now + 3600,
-        _ => now + 60,
+        "open" | "none" => now.saturating_add(300),
+        "unavailable" => now.saturating_add(3600),
+        _ => now.saturating_add(60),
     };
-    publish(post_state.git_token, state, refresh_at, pr);
+    publish(state, refresh_at, pr);
 }
