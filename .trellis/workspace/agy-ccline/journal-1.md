@@ -140,3 +140,25 @@ Added lean 143-line .github/workflows/build.yml following Nanboom233/Sub2API-Plu
 ### Status
 
 [OK] **Completed**
+
+
+## Session 6: Add Claude parity, virtual hook, and process bounds
+<!-- trellis-session: v=2 fp=d273caa375ff040c -->
+
+**Date**: 2026-12-03
+**Task**: Add Claude parity, virtual hook, and process bounds
+**Branch**: `main`
+
+### Summary
+
+Add zero-file Node virtual transcript hook, statusline parity and official model pricing, process-group timeout and stdout bounds, explicit PR repository flags, and v0.1.1 release.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `3e1b640` | feat(statusline): add Claude parity, virtual hook, and process bounds |
+
+### Status
+
+[OK] **Completed**

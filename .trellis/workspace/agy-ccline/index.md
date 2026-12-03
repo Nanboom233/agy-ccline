@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 5
-- **Last Active**: 2026-12-01
+- **Total Sessions**: 6
+- **Last Active**: 2026-12-03
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~142 | Active |
+| `journal-1.md` | ~164 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 6 | 2026-12-03 | Add Claude parity, virtual hook, and process bounds | `3e1b640` | `main` |
 | 5 | 2026-12-01 | Add Lean GitHub Build and Release Workflow | `83a5791` | `main` |
 | 4 | 2026-12-01 | Codex Session Token Accounting, Redundancy Cleanup, and README Preview | `cc64c93`, `5558c19` | `main` |
 | 3 | 2026-12-01 | Real context breakdown, flexible CLI parsing, and Rustdoc spec alignment | `6415c3c`, `caa3b81` | `main` |
