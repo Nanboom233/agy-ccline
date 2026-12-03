@@ -1,0 +1,10 @@
+{"file": ".trellis/spec/languages/rust.md", "reason": "Rust module responsibilities, zero-unsafe rule, dependency cap, rustdoc rules, and verification commands"}
+{"file": ".trellis/spec/engineering/architecture.md", "reason": "Single-owner responsibility boundaries and anti-redundancy rules"}
+{"file": ".trellis/spec/engineering/data-contracts.md", "reason": "Boundary validation and preserving non-null invalid upstream states"}
+{"file": ".trellis/spec/engineering/errors-and-logging.md", "reason": "Callback exception propagation and safe single-line spawn diagnostics"}
+{"file": ".trellis/spec/engineering/testing.md", "reason": "Isolated observable contract testing rules"}
+{"file": ".trellis/spec/guides/writing.md", "reason": "Simplified Technical English rules for comments and documentation"}
+{"file": ".trellis/spec/guides/tool-use.md", "reason": "File editing and Trash cleanup rules"}
+{"file": ".trellis/tasks/12-01-claude-parity-audit-and-hook/research/official-claude-schema-and-hooks.md", "reason": "Official Claude statusline stdin schema and Node.js NODE_OPTIONS --import docs"}
+{"file": ".trellis/tasks/12-01-claude-parity-audit-and-hook/research/transcript-jsonl-universal-format.md", "reason": "Universal 2-3 line Claude JSONL format, dedup keys, and virtual path contract"}
+{"file": ".trellis/tasks/12-01-claude-parity-audit-and-hook/research/official-model-pricing-2026.md", "reason": "Official Gemini and Claude API token pricing rates and costUSD attribution rules"}

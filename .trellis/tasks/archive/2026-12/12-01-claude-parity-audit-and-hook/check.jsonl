@@ -1,0 +1,8 @@
+{"file": ".trellis/spec/languages/rust.md", "reason": "Rust lint, clippy, rustdoc, cross-target, and module-boundary checks"}
+{"file": ".trellis/spec/engineering/architecture.md", "reason": "Structural redundancy and responsibility-boundary audit"}
+{"file": ".trellis/spec/engineering/data-contracts.md", "reason": "Boundary validation and non-null invalid field preservation check"}
+{"file": ".trellis/spec/engineering/errors-and-logging.md", "reason": "Error propagation and safe diagnostic checks"}
+{"file": ".trellis/spec/engineering/testing.md", "reason": "Observable contract and test isolation verification"}
+{"file": ".trellis/spec/guides/writing.md", "reason": "Simplified Technical English check on docs and comments"}
+{"file": ".trellis/tasks/12-01-claude-parity-audit-and-hook/research/transcript-jsonl-universal-format.md", "reason": "Verify universal virtual JSONL schema, dedup keys, and real-disk non-destructive merge"}
+{"file": ".trellis/tasks/12-01-claude-parity-audit-and-hook/research/official-model-pricing-2026.md", "reason": "Verify built-in official Gemini and Claude pricing rates and costUSD attribution rules"}
