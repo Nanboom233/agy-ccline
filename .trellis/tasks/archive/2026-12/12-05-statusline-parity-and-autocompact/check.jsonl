@@ -1,0 +1,6 @@
+{"file": ".trellis/spec/languages/rust.md", "reason": "Verify module DAG, Cargo gates, rustdoc warnings, cache layout, and comments."}
+{"file": ".trellis/spec/engineering/architecture.md", "reason": "Verify clean single-owner placement and zero structural redundancy."}
+{"file": ".trellis/spec/engineering/data-contracts.md", "reason": "Verify schema boundary validation for quota, bridge, context_window, and forwarded stdin."}
+{"file": ".trellis/spec/engineering/testing.md", "reason": "Verify real boundary tests, no production source regex assertions, and isolated temp/home paths."}
+{"file": ".trellis/spec/guides/writing.md", "reason": "Verify strict ASD-STE100 compliance in all changed comments and docs."}
+{"file": ".trellis/tasks/12-05-statusline-parity-and-autocompact/research/parity-autocompact-and-stdin-cap.md", "reason": "Cross-check implementation against verified ccline 2.0.1 and Claude Code v2.1.336 contracts."}

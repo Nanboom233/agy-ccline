@@ -1,0 +1,7 @@
+{"file": ".trellis/spec/languages/rust.md", "reason": "Crate layout, module dependency DAG, SQLite/protobuf/cache rules, rustdoc rules, and verification commands."}
+{"file": ".trellis/spec/engineering/architecture.md", "reason": "Single-owner contracts, responsibility boundaries, and avoiding speculative abstractions."}
+{"file": ".trellis/spec/engineering/data-contracts.md", "reason": "Boundary validation, preserving missing vs invalid vs empty states, and keeping test data outside business storage."}
+{"file": ".trellis/spec/engineering/errors-and-logging.md", "reason": "Preserve observed failures, safe diagnostics, and retry bounds."}
+{"file": ".trellis/spec/engineering/testing.md", "reason": "Real boundary assertions, isolated test resources, and avoiding redundant test bloat."}
+{"file": ".trellis/spec/guides/writing.md", "reason": "Strict ASD-STE100 Simplified Technical English rules for comments and docs."}
+{"file": ".trellis/tasks/12-05-statusline-parity-and-autocompact/research/parity-autocompact-and-stdin-cap.md", "reason": "Verified host, binary, Claude Code v2.1.336, and CCometixLine 2.0.1 contracts."}
