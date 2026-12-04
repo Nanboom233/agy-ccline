@@ -184,3 +184,25 @@ Add encrypted and plaintext agy .pb session decoding, local Mach-O/PE/ELF key ex
 ### Status
 
 [OK] **Completed**
+
+
+## Session 8: Statusline parity mappings, autocompact window, and role bound (v0.2.0)
+<!-- trellis-session: v=2 fp=c876760db3149695 -->
+
+**Date**: 2026-12-05
+**Task**: Statusline parity mappings, autocompact window, and role bound (v0.2.0)
+**Branch**: `main`
+
+### Summary
+
+Implemented statusline parity mappings, auto-compact context percentages, and the 256-byte subagents[].role bound for v0.2.0. Polished codebase comments, refreshed Rust specs and README, verified macOS and Windows gates, and tagged v0.2.0.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `3d2e2ce` | feat(statusline)!: add parity mappings, autocompact math, and role bound |
+
+### Status
+
+[OK] **Completed**

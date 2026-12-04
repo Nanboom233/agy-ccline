@@ -8,7 +8,7 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 7
+- **Total Sessions**: 8
 - **Last Active**: 2026-12-05
 <!-- @@@/auto:current-status -->
 
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~186 | Active |
+| `journal-1.md` | ~208 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 8 | 2026-12-05 | Statusline parity mappings, autocompact window, and role bound (v0.2.0) | `3d2e2ce` | `main` |
 | 7 | 2026-12-05 | Adapt agy-ccline to agy .pb session writes | `f03e5d8` | `main` |
 | 6 | 2026-12-03 | Add Claude parity, virtual hook, and process bounds | `3e1b640` | `main` |
 | 5 | 2026-12-01 | Add Lean GitHub Build and Release Workflow | `83a5791` | `main` |
