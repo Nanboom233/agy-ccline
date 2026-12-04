@@ -1,4 +1,5 @@
 //! Direct `.git` workspace parsing and non-blocking cached PR/MR lookups.
+use crate::{fnv1a_with, user_cache_dir, FNV_OFFSET};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -7,21 +8,29 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-
+/// Repository metadata read from the worktree and common Git directory.
 pub(crate) struct GitMetadata {
+    /// Worktree root directory.
     pub(crate) checkout_root: PathBuf,
+    /// Current branch name when HEAD is not detached.
     pub(crate) branch: Option<String>,
+    /// Linked worktree details when `.git` is a file.
     pub(crate) worktree: Option<WorktreeInfo>,
     /// `(host, owner, name)` from `origin`. The `owner` retains GitLab subgroup segments.
     pub(crate) repo: Option<(String, String, String)>,
+    /// Per-worktree Git directory.
     gitdir: PathBuf,
+    /// Shared common Git directory.
     commondir: PathBuf,
 }
 
+/// Linked worktree details from `gitdir` metadata.
 pub(crate) struct WorktreeInfo {
+    /// Worktree name.
     pub(crate) name: String,
+    /// Recorded original working directory.
     pub(crate) original_cwd: Option<PathBuf>,
+    /// Recorded original branch.
     pub(crate) original_branch: Option<String>,
 }
 
@@ -59,14 +68,6 @@ fn resolve_ref(common: &Path, reference: &str, packed: &str) -> Option<String> {
         .map(|(oid, _)| oid.to_owned())
 }
 
-fn fnv1a_with(bytes: &[u8], mut hash: u64) -> u64 {
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
-}
-
 fn mtime_pair(path: &Path) -> (i64, u32) {
     match fs::metadata(path).and_then(|meta| meta.modified()) {
         Ok(time) => match time.duration_since(UNIX_EPOCH) {
@@ -77,16 +78,24 @@ fn mtime_pair(path: &Path) -> (i64, u32) {
     }
 }
 
+/// Subset of `[core]` and `[remote "origin"]` config values.
 struct CoreConfig {
+    /// `core.bare` value.
     bare: bool,
+    /// Whether `core.worktree` is set.
     has_worktree: bool,
+    /// `remote.origin.url` value.
     origin_url: Option<String>,
 }
 
 fn scan_core_config(content: &str) -> CoreConfig {
+    /// Config section currently being parsed.
     enum Section {
+        /// Any other section.
         Other,
+        /// `[core]` section.
         Core,
+        /// `[remote "origin"]` section.
         Origin,
     }
     let mut bare = false;
@@ -227,10 +236,15 @@ fn parse_remote_url(url: &str) -> Option<(String, String, String)> {
     Some((host.to_owned(), owner.to_owned(), name.to_owned()))
 }
 
+/// Resolved Git directory layout for a worktree.
 struct GitLayout {
+    /// Per-worktree Git directory.
     gitdir: PathBuf,
+    /// Shared common Git directory.
     commondir: PathBuf,
+    /// Linked worktree identifier when present.
     worktree_id: Option<String>,
+    /// Worktree root directory.
     checkout_root: PathBuf,
 }
 
@@ -396,73 +410,12 @@ fn read_branch_state(gitdir: &Path, commondir: &Path, branch: &str) -> Option<u6
     Some(token)
 }
 
-fn user_hash(home: Option<&Path>) -> String {
-    let Some(home) = home else {
-        return "default".to_owned();
-    };
-    format!(
-        "{:016x}",
-        fnv1a_with(home.as_os_str().as_encoded_bytes(), FNV_OFFSET)
-    )
-}
-
-fn is_valid_dir(meta: &fs::Metadata, mode: u32) -> bool {
-    if !meta.file_type().is_dir() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if mode == 0o700 && (meta.permissions().mode() & 0o077 != 0) {
-            return false;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    true
-}
-
-fn ensure_dir(path: &Path, mode: u32) -> Option<PathBuf> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => return is_valid_dir(&meta, mode).then(|| path.to_path_buf()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-    #[cfg(unix)]
-    let created = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = fs::DirBuilder::new();
-        builder.mode(mode);
-        builder.create(path)
-    };
-    #[cfg(not(unix))]
-    let created = fs::create_dir(path);
-    match created {
-        Ok(()) =>
-        {
-            #[cfg(unix)]
-            if mode == 0o1777 {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(mode)).ok()?;
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(_) => return None,
-    }
-    let meta = fs::symlink_metadata(path).ok()?;
-    is_valid_dir(&meta, mode).then(|| path.to_path_buf())
-}
-
-fn cache_dir(home: Option<&Path>) -> Option<PathBuf> {
-    let temp = std::env::temp_dir();
-    let root = ensure_dir(&temp.join("agy-ccline"), 0o1777)?;
-    let pr = ensure_dir(&root.join("pr"), 0o1777)?;
-    ensure_dir(&pr.join(user_hash(home)), 0o700)
-}
-
 #[derive(Clone, Copy)]
+/// Hosting provider for a repository.
 enum Provider {
+    /// GitHub.
     GitHub,
+    /// GitLab.
     GitLab,
 }
 
@@ -510,11 +463,17 @@ impl Provider {
     }
 }
 
+/// Cache identity for one repository branch on a provider.
 struct Identity<'a> {
+    /// Hosting provider.
     provider: Provider,
+    /// Repository host.
     host: &'a str,
+    /// Repository owner or group.
     owner: &'a str,
+    /// Repository name.
     name: &'a str,
+    /// Branch name.
     branch: &'a str,
 }
 
@@ -548,10 +507,15 @@ impl<'a> Identity<'a> {
     }
 }
 
+/// Parsed PR cache record.
 struct CacheRecord {
+    /// Git state token for cache invalidation.
     git_token: u64,
+    /// Cached availability state.
     state: String,
+    /// Next refresh time in Unix seconds.
     refresh_at: u64,
+    /// Cached PR payload.
     pr: Option<Value>,
 }
 
@@ -614,10 +578,10 @@ fn open_lock(cache_dir: &Path, key: &str) -> Option<File> {
         .ok()
 }
 
-/// Returns a cached open PR for [`GitMetadata`] and starts a detached refresh when stale.
+/// Serves a cached open PR for [`GitMetadata`] and starts a detached refresh when stale.
 pub(crate) fn resolve_pr(git_meta: &GitMetadata, home: Option<&Path>, now: u64) -> Option<Value> {
     let identity = Identity::from_meta(git_meta)?;
-    let cache_dir = cache_dir(home)?;
+    let cache_dir = user_cache_dir(home, Some("pr"))?;
     let key = identity.key();
     let cache_path = cache_dir.join(format!("{key}.json"));
     let record = read_record(&cache_path, &identity);
@@ -661,9 +625,13 @@ fn spawn_worker(cache_dir: &Path, checkout_root: &Path) {
     let _ = command.spawn();
 }
 
+/// Captured CLI process result.
 struct CliOutput {
+    /// Exit status when the process exited normally.
     status: Option<i32>,
+    /// Captured standard output.
     stdout: Vec<u8>,
+    /// Captured standard error.
     stderr: Vec<u8>,
 }
 

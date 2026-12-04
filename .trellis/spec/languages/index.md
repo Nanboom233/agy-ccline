@@ -4,7 +4,7 @@ Select the guideline for the Rust code in this repository.
 
 ## Pre-Development Checklist
 
-- [Rust](rust.md): module layout, dependencies, SQLite and runtime state rules, comments, and verification commands.
+- [Rust](rust.md): module layout, dependencies, SQLite, protobuf, and runtime state rules, comments, and verification commands.
 
 For build, dependency, and executable replacement rules, also read [Build Rules](../build/index.md).
 

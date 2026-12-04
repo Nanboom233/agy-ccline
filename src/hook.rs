@@ -4,17 +4,17 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-/// Truthful session facts used to prepare a virtual Claude transcript.
+/// Session facts that [`prepare()`] turns into a virtual Claude transcript.
 pub(crate) struct HookInput<'a> {
     /// Upstream session identifier, when present.
     pub(crate) session_id: Option<&'a str>,
-    /// Display session title, when present; never empty.
+    /// Non-empty display session title, when present.
     pub(crate) session_name: Option<&'a str>,
-    /// Current working directory used for the Claude project slug; never empty.
+    /// Non-empty current working directory that derives the Claude project slug.
     pub(crate) cwd: Option<&'a str>,
-    /// Model label embedded in assistant transcript records.
+    /// Model label for assistant transcript records.
     pub(crate) model: Option<&'a str>,
-    /// User home directory inherited from the process environment.
+    /// Home directory path from `HOME` or `USERPROFILE`.
     pub(crate) home: Option<&'a Path>,
     /// Prior-turn `[input, output, cache creation, cache read]` tokens, when nonzero.
     pub(crate) prior_usage: Option<[u64; 4]>,
@@ -22,9 +22,9 @@ pub(crate) struct HookInput<'a> {
     pub(crate) latest_usage: Option<[u64; 4]>,
     /// Positive `[first_ms, last_ms]` across valid completed steps.
     pub(crate) step_time_bounds: Option<[i64; 2]>,
-    /// Validated prior-turn cost in USD.
+    /// Prior-turn cost in USD.
     pub(crate) prior_cost_usd: Option<f64>,
-    /// Validated latest-turn or upstream session cost in USD.
+    /// Latest-turn or upstream session cost in USD.
     pub(crate) latest_cost_usd: Option<f64>,
     /// Current Unix time in milliseconds.
     pub(crate) now_ms: i64,
@@ -32,7 +32,7 @@ pub(crate) struct HookInput<'a> {
 
 /// Prepared environment and transcript path for a zero-file hook.
 pub(crate) struct HookPlan {
-    /// Virtual Claude transcript path exposed to the child.
+    /// Virtual Claude transcript path for the child process.
     pub(crate) transcript_path: String,
     /// Child `NODE_OPTIONS` value including the inline preload import.
     pub(crate) node_options: String,
@@ -118,8 +118,8 @@ fn deduplicate_roots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     roots
 }
 
-/// Resolves the deepest existing ancestor of `path` and re-attaches the missing suffix.
 fn canonical_alias(path: &Path) -> Option<PathBuf> {
+    // Walk to the deepest existing ancestor, then re-attach the missing suffix.
     let mut suffix = PathBuf::new();
     for ancestor in path.ancestors() {
         match fs::canonicalize(ancestor) {
@@ -130,8 +130,8 @@ fn canonical_alias(path: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Appends each root's symlink-resolved alias so `fs.realpath` results stay registered.
 fn with_canonical_aliases(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    // Register each root's symlink-resolved alias for `fs.realpath` results.
     let mut roots = Vec::with_capacity(paths.len() * 2);
     for path in paths {
         let alias = canonical_alias(&path);
@@ -167,6 +167,7 @@ fn config_roots(home: Option<&Path>) -> Option<(PathBuf, Vec<PathBuf>)> {
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
+    /// Base64 digit table for the preload payload.
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -191,6 +192,7 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
+    // Clamp to positive 53-bit integers so JS Number represents fileIno exactly.
     let mut hash = 0xcbf29ce484222325u64;
     for byte in bytes {
         hash ^= u64::from(*byte);
@@ -215,7 +217,7 @@ fn merge_node_options(token: &str) -> String {
     }
 }
 
-/// Prepares a zero-file Node.js transcript overlay when truthful session data exists.
+/// Prepares a zero-file Node.js transcript overlay when valid session data exists.
 pub(crate) fn prepare(input: HookInput<'_>) -> Option<HookPlan> {
     let session_id = input
         .session_id
@@ -238,6 +240,7 @@ pub(crate) fn prepare(input: HookInput<'_>) -> Option<HookPlan> {
         .map(|root| root.to_string_lossy().into_owned())
         .collect();
     let model = input.model.filter(|model| !model.is_empty());
+    // Expected Claude Code transcript schema version: 2.1.295.
     let assistant_line = |index: u8, timestamp_ms: i64, usage: [u64; 4], cost_usd: Option<f64>| {
         let mut line = json!({
             "type": "assistant",

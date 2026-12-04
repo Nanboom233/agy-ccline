@@ -1,7 +1,10 @@
 //! Integration tests for `agy-ccline` against a stub target and optional `CCLINE_TEST_BIN`.
+#[path = "support/pb_fixtures.rs"]
+mod pb_fixtures;
 #[allow(dead_code)]
 #[path = "support/stub.rs"]
 mod stub;
+use pb_fixtures::*;
 
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
@@ -15,10 +18,15 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// Temporary session fixture rooted in a unique directory.
 struct Fixture {
+    /// Temporary user home directory.
     home: PathBuf,
+    /// CCLINE_HOME directory for bridge files.
     ccline: PathBuf,
+    /// Antigravity conversations directory.
     conversations: PathBuf,
+    /// Fixed fixture timestamp in milliseconds.
     now_ms: i64,
 }
 
@@ -102,19 +110,22 @@ impl Fixture {
 
     fn base_command(&self) -> Command {
         let mut command = Command::new(wrapper_binary());
-        #[cfg(windows)]
-        command.env("USERPROFILE", &self.home);
-        #[cfg(not(windows))]
+        let empty_bin = self.home.join("empty-bin");
+        fs::create_dir_all(&empty_bin).unwrap();
         command.env("HOME", &self.home);
+        command.env("USERPROFILE", &self.home);
         command
             .env_remove("CCLINE_HOME")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("NODE_OPTIONS")
             .env_remove("AGY_CLAUDE_HOOK_PAYLOAD")
             .env_remove("AGY_CCLINE_PR_WORKER")
+            .env_remove("AGY_BIN")
+            .env_remove("LOCALAPPDATA")
             .env("TMPDIR", &self.home)
             .env("TMP", &self.home)
             .env("TEMP", &self.home)
+            .env("PATH", &empty_bin)
             .current_dir(&self.home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -124,16 +135,13 @@ impl Fixture {
 
     fn command(&self, extra_args: &[&str]) -> Command {
         let stub = stub_binary();
-        let empty_bin = self.home.join("empty-bin");
-        fs::create_dir_all(&empty_bin).unwrap();
         let mut command = self.base_command();
         command
             .arg("--")
             .arg(&stub)
             .arg("--capture")
             .arg(self.capture_path())
-            .args(extra_args)
-            .env("PATH", &empty_bin);
+            .args(extra_args);
         command
     }
 
@@ -301,8 +309,12 @@ impl Drop for Fixture {
     }
 }
 
+/// Temporary directory for Node.js probe files.
 #[cfg(unix)]
-struct ProbeTempDir(PathBuf);
+struct ProbeTempDir(
+    /// Temporary directory path.
+    PathBuf,
+);
 
 #[cfg(unix)]
 impl ProbeTempDir {
@@ -372,8 +384,6 @@ fn official_cost(
 }
 
 fn hook_capture_command(fixture: &Fixture, separator: bool, env_path: &Path) -> Command {
-    let empty_bin = fixture.home.join("empty-bin");
-    fs::create_dir_all(&empty_bin).unwrap();
     let mut command = fixture.base_command();
     if separator {
         command.arg("--");
@@ -383,8 +393,7 @@ fn hook_capture_command(fixture: &Fixture, separator: bool, env_path: &Path) -> 
         .arg("--capture")
         .arg(fixture.capture_path())
         .arg("--env-hook")
-        .arg(env_path)
-        .env("PATH", &empty_bin);
+        .arg(env_path);
     command
 }
 
@@ -450,62 +459,6 @@ fn modified(path: &Path) -> SystemTime {
     path.metadata().unwrap().modified().unwrap()
 }
 
-fn write_varint(out: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let byte = (value & 0x7f) as u8;
-        value >>= 7;
-        out.push(byte | if value == 0 { 0 } else { 0x80 });
-        if value == 0 {
-            break;
-        }
-    }
-}
-
-fn proto_varint(out: &mut Vec<u8>, field: u64, value: u64) {
-    write_varint(out, field << 3);
-    write_varint(out, value);
-}
-
-fn proto_bytes(out: &mut Vec<u8>, field: u8, value: &[u8]) {
-    write_varint(out, (u64::from(field) << 3) | 2);
-    write_varint(out, value.len() as u64);
-    out.extend_from_slice(value);
-}
-
-fn encode_gen_metadata(
-    estimated_tokens_used: u64,
-    max_context_tokens: u64,
-    entries: &[(Option<u64>, u64)],
-    padding_len: usize,
-) -> Vec<u8> {
-    let mut breakdown = Vec::new();
-    for &(category, tokens) in entries {
-        let mut entry = Vec::new();
-        if let Some(id) = category {
-            proto_varint(&mut entry, 2, id);
-        }
-        proto_varint(&mut entry, 4, tokens);
-        proto_bytes(&mut breakdown, 1, &entry);
-    }
-    let mut context_window = Vec::new();
-    proto_varint(&mut context_window, 1, estimated_tokens_used);
-    if !breakdown.is_empty() {
-        proto_bytes(&mut context_window, 3, &breakdown);
-    }
-    proto_varint(&mut context_window, 4, max_context_tokens);
-    let mut chat_start = Vec::new();
-    proto_bytes(&mut chat_start, 10, &context_window);
-    let mut chat_model = Vec::new();
-    proto_varint(&mut chat_model, 1, 42);
-    if padding_len > 0 {
-        proto_bytes(&mut chat_model, 2, &vec![b'p'; padding_len]);
-    }
-    proto_bytes(&mut chat_model, 9, &chat_start);
-    let mut top = Vec::new();
-    proto_bytes(&mut top, 1, &chat_model);
-    top
-}
-
 fn add_gen_metadata(conn: &Connection, index: i64, blob: &[u8]) {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);",
@@ -516,41 +469,6 @@ fn add_gen_metadata(conn: &Connection, index: i64, blob: &[u8]) {
         params![index, blob, blob.len() as i64],
     )
     .unwrap();
-}
-
-fn encode_timestamps(timestamps: &[(u8, i64)]) -> Vec<u8> {
-    let mut result = Vec::new();
-    for &(field, time) in timestamps {
-        let mut timestamp = Vec::new();
-        proto_varint(&mut timestamp, 1, (time / 1000) as u64);
-        proto_varint(&mut timestamp, 2, ((time % 1000) * 1_000_000) as u64);
-        proto_bytes(&mut result, field, &timestamp);
-    }
-    result
-}
-
-fn encode_usage(input: u64, cached: u64, output: u64, fallback: bool) -> Vec<u8> {
-    let mut usage = Vec::new();
-    proto_varint(&mut usage, 2, input);
-    proto_varint(&mut usage, 5, cached);
-    if fallback {
-        proto_varint(&mut usage, 9, 30);
-        proto_varint(&mut usage, 10, output - 30);
-    } else {
-        proto_varint(&mut usage, 3, output);
-    }
-    usage
-}
-
-fn encode_step(finished: i64, input: u64, cached: u64, output: u64, fallback: bool) -> Vec<u8> {
-    let mut result =
-        encode_timestamps(&[(1, finished - 3250), (6, finished - 2000), (7, finished)]);
-    proto_bytes(
-        &mut result,
-        9,
-        &encode_usage(input, cached, output, fallback),
-    );
-    result
 }
 
 fn insert_step(conn: &Connection, index: i64, step_type: i64, status: i64, metadata: &[u8]) {
@@ -572,6 +490,217 @@ fn add_step(
 ) {
     let blob = encode_step(finished, input, cached, output, fallback);
     insert_step(conn, index, 15, 3, &blob);
+}
+
+fn pb_path(fixture: &Fixture) -> PathBuf {
+    fixture.conversations.join("fixture-session.pb")
+}
+
+fn write_pb(fixture: &Fixture, bytes: &[u8]) -> PathBuf {
+    let path = pb_path(fixture);
+    fs::write(&path, bytes).unwrap();
+    path
+}
+
+fn user_cache_files(home: &Path, subdir: Option<&str>, file_name: Option<&str>) -> Vec<PathBuf> {
+    let mut entries = Vec::new();
+    if let Ok(users) = fs::read_dir(home.join("agy-ccline")) {
+        for user in users.flatten() {
+            let directory = match subdir {
+                Some(subdir) => user.path().join(subdir),
+                None => user.path(),
+            };
+            match file_name {
+                Some(file_name) => {
+                    let path = directory.join(file_name);
+                    if path.is_file() {
+                        entries.push(path);
+                    }
+                }
+                None => {
+                    if let Ok(files) = fs::read_dir(&directory) {
+                        entries.extend(files.flatten().map(|entry| entry.path()));
+                    }
+                }
+            }
+        }
+    }
+    entries
+}
+
+fn cache_value(home: &Path, subdir: Option<&str>, file_name: &str) -> Option<Value> {
+    let entries = user_cache_files(home, subdir, Some(file_name));
+    assert!(entries.len() <= 1, "duplicate caches: {entries:?}");
+    entries.first().map(read_json)
+}
+
+fn pb_cache_value(home: &Path, file_name: &str) -> Option<Value> {
+    cache_value(home, Some("pb"), file_name)
+}
+
+fn key_cache_value(home: &Path) -> Option<Value> {
+    cache_value(home, None, "agy-key.json")
+}
+
+fn set_file_modified_ms(path: &Path, time_ms: i64) {
+    let time = UNIX_EPOCH + Duration::from_millis(time_ms as u64);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+fn rewrite_preserving_mtime(path: &Path, bytes: &[u8]) {
+    let modified = fs::metadata(path).unwrap().modified().unwrap();
+    fs::write(path, bytes).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+}
+
+fn render_pb_with_binary(fixture: &Fixture, binary: &Path, input: &Value) -> Value {
+    let mut command = fixture.command(&[]);
+    command.env("AGY_BIN", binary);
+    let output = run_command(command, input);
+    assert!(output.status.success(), "{output:?}");
+    read_json(fixture.capture_path())
+}
+
+fn encrypted_sample_pb(finished: i64, key: &[u8; 32]) -> Vec<u8> {
+    encrypt_pb(key, &sample_pb_plaintext(finished))
+}
+
+fn write_fixture_binary_with(
+    fixture: &Fixture,
+    container: Container,
+    corruptions: Corruptions,
+) -> PathBuf {
+    let path = fixture.home.join("agy-test-binary");
+    write_test_binary(&path, container, corruptions);
+    path
+}
+
+fn write_fixture_binary(fixture: &Fixture, container: Container) -> PathBuf {
+    write_fixture_binary_with(fixture, container, Corruptions::default())
+}
+
+fn render_valid_encrypted_pb(fixture: &Fixture, container: Container) -> (PathBuf, PathBuf, Value) {
+    let binary = write_fixture_binary(fixture, container);
+    let path = write_pb(
+        fixture,
+        &encrypted_sample_pb(fixture.now_ms - 1000, PB_TEST_KEY),
+    );
+    let captured = render_pb_with_binary(fixture, &binary, &fixture.input("Gemini Fixture"));
+    (binary, path, captured)
+}
+
+fn assert_simple_pb_metrics(captured: &Value) {
+    let cache = &captured["prompt_cache"];
+    assert_eq!(cache["caching_observed"], true);
+    assert_eq!(cache["requests"], 1);
+    assert_eq!(cache["misses"], 0);
+    assert_eq!(cache["expected_rebuilds"], 0);
+    assert!((cache["hit_ratio"].as_f64().unwrap() - 0.9).abs() < 1e-6);
+    assert_eq!(captured["cost"]["total_api_duration_ms"], 3250);
+    assert_eq!(captured["output_style"]["name"], "200 used");
+    assert_eq!(
+        captured["context_window"]["current_usage"],
+        json!({
+            "input_tokens": 100,
+            "output_tokens": 100,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 900,
+        })
+    );
+}
+
+fn assert_no_pb_metrics(captured: &Value) {
+    assert!(captured.get("prompt_cache").is_none(), "{captured}");
+    assert!(
+        captured["cost"].get("total_api_duration_ms").is_none(),
+        "{captured}"
+    );
+}
+
+fn remove_key_caches(home: &Path) {
+    for path in user_cache_files(home, None, Some("agy-key.json")) {
+        fs::remove_file(path).unwrap();
+    }
+}
+
+fn hex_bytes(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).unwrap())
+        .collect()
+}
+
+fn render_dual_format(
+    fixture: &Fixture,
+    wal: bool,
+    db_step: bool,
+    pb_bytes: Option<&[u8]>,
+    times: (Option<i64>, Option<i64>, Option<i64>),
+) -> Value {
+    let conn = if db_step {
+        let conn = fixture.database(wal);
+        add_step(&conn, 1, fixture.now_ms - 1000, 5_000, 0, 500, false);
+        Some(conn)
+    } else {
+        None
+    };
+    let db_path = fixture.conversations.join("fixture-session.db");
+    if let Some(ms) = times.0 {
+        set_file_modified_ms(&db_path, ms);
+    }
+    if let Some(ms) = times.1 {
+        let wal_path = wal_path_for(&db_path);
+        if wal_path.exists() {
+            set_file_modified_ms(&wal_path, ms);
+        }
+    }
+    if let Some(bytes) = pb_bytes {
+        write_pb(fixture, bytes);
+        if let Some(ms) = times.2 {
+            set_file_modified_ms(&pb_path(fixture), ms);
+        }
+    }
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    drop(conn);
+    captured
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+fn hex_text(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(unix)]
+fn test_mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+fn wal_path_for(db_path: &Path) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push("-wal");
+    PathBuf::from(os)
+}
+
+fn assert_db_metrics(captured: &Value) {
+    assert_eq!(captured["output_style"]["name"], "5.5k used");
+    assert_eq!(captured["prompt_cache"]["requests"], 1);
+    assert_eq!(captured["cost"]["total_api_duration_ms"], 3250);
 }
 
 fn write_git_repo(root: &Path, oid: &str, origin_url: Option<&str>) {
@@ -636,16 +765,7 @@ fn find_cache_record_named(home: &Path, name: &str) -> Option<Value> {
 }
 
 fn cache_dir_entries(home: &Path) -> Vec<PathBuf> {
-    let root = home.join("agy-ccline/pr");
-    let mut entries = Vec::new();
-    if let Ok(users) = fs::read_dir(root) {
-        for user in users.flatten() {
-            if let Ok(files) = fs::read_dir(user.path()) {
-                entries.extend(files.flatten().map(|entry| entry.path()));
-            }
-        }
-    }
-    entries
+    user_cache_files(home, Some("pr"), None)
 }
 
 fn wait_until(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
@@ -764,7 +884,7 @@ fn worker_env_dispatch_never_reaches_child() {
     let fixture = Fixture::new();
     let mut command = fixture.base_command();
     command
-        .arg(fixture.home.join("agy-ccline/pr"))
+        .arg(fixture.home.join("agy-ccline/00000000/pr"))
         .arg(&fixture.home)
         .env("AGY_CCLINE_PR_WORKER", "1");
     let output = command.stdin(Stdio::null()).output().unwrap();
@@ -1877,6 +1997,22 @@ fn github_open_pr_flow_caches_and_injects() {
         .into_iter()
         .find(|path| path.extension().is_some_and(|ext| ext == "json"))
         .unwrap();
+    let pr_dir = cache_file.parent().unwrap();
+    assert_eq!(pr_dir.file_name().unwrap().to_string_lossy(), "pr");
+    assert_eq!(
+        pr_dir.parent().unwrap().parent().unwrap().to_path_buf(),
+        fixture.home.join("agy-ccline")
+    );
+    assert_eq!(
+        pr_dir
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .len(),
+        8
+    );
     let mut corrupt = record;
     corrupt["pr"] = Value::Null;
     fs::write(&cache_file, corrupt.to_string()).unwrap();
@@ -3547,6 +3683,714 @@ console.log(JSON.stringify({ ok: true }));
         assert!(!claude_home.exists());
         fs::remove_file(&transcript).unwrap();
     }
+}
+
+#[test]
+fn pb_plaintext_fallback_and_empty_j0_validation() {
+    let fixture = Fixture::new();
+    write_pb(&fixture, &sample_pb_plaintext(fixture.now_ms - 1000));
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert_simple_pb_metrics(&captured);
+
+    let fixture = Fixture::new();
+    let binary = write_fixture_binary(&fixture, Container::Macho);
+    write_pb(&fixture, &empty_encrypted_pb(PB_TEST_KEY, true));
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_no_pb_metrics(&captured);
+    let cache = pb_cache_value(&fixture.home, "fixture-session.json")
+        .expect("valid empty encrypted pb should be cached");
+    assert_eq!(cache["steps"], json!([]));
+    assert!(cache["breakdown"].is_null());
+
+    let fixture = Fixture::new();
+    let binary = write_fixture_binary(&fixture, Container::Macho);
+    write_pb(&fixture, &empty_encrypted_pb(PB_TEST_KEY, false));
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_no_pb_metrics(&captured);
+    assert!(user_cache_files(&fixture.home, Some("pb"), Some("fixture-session.json")).is_empty());
+}
+
+#[test]
+fn pb_extracts_keys_from_synthetic_containers() {
+    for binary_kind in [Container::Macho, Container::Pe, Container::Elf] {
+        let fixture = Fixture::new();
+        let (_binary, pb_path, captured) = render_valid_encrypted_pb(&fixture, binary_kind);
+        assert_simple_pb_metrics(&captured);
+        let cache =
+            pb_cache_value(&fixture.home, "fixture-session.json").expect("pb cache should exist");
+        assert_eq!(cache["v"], 1);
+        assert_eq!(cache["path"], json!(pb_path.to_string_lossy()));
+        assert_eq!(cache["fp"].as_array().unwrap().len(), 5);
+        assert_eq!(cache["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(cache["steps"][0][0], 0);
+        assert_eq!(cache["breakdown"][0], 150_000);
+        assert_eq!(cache["breakdown"][1], 512_000);
+        let key_cache = key_cache_value(&fixture.home).expect("key cache should exist");
+        assert_eq!(key_cache["v"], 1);
+        assert_eq!(key_cache["key_hex"].as_str().unwrap().len(), 64);
+        let root = fixture.home.join("agy-ccline");
+        let users: Vec<PathBuf> = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        assert_eq!(users.len(), 1);
+        let user = &users[0];
+        let name = user.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name.len(), 8);
+        assert!(
+            name.bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
+            "{name}"
+        );
+        let pb_dir = user.join("pb");
+        let key_file = user.join("agy-key.json");
+        let pb_file = pb_dir.join("fixture-session.json");
+        assert!(pb_dir.is_dir() && key_file.is_file() && pb_file.is_file());
+        #[cfg(unix)]
+        {
+            assert_eq!(test_mode(&root), 0o1777);
+            assert_eq!(test_mode(user), 0o700);
+            assert_eq!(test_mode(&pb_dir), 0o700);
+            assert_eq!(test_mode(&key_file), 0o600);
+            assert_eq!(test_mode(&pb_file), 0o600);
+        }
+    }
+}
+
+#[test]
+fn pb_rejects_bad_closures_and_truncated_binaries() {
+    for container in [Container::Macho, Container::Pe, Container::Elf] {
+        let fixture = Fixture::new();
+        let binary = write_fixture_binary_with(
+            &fixture,
+            container,
+            Corruptions {
+                bad_closure: true,
+                ..Corruptions::default()
+            },
+        );
+        write_pb(
+            &fixture,
+            &encrypted_sample_pb(fixture.now_ms - 1000, PB_TEST_KEY),
+        );
+        let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+        assert_no_pb_metrics(&captured);
+        assert!(
+            user_cache_files(&fixture.home, Some("pb"), Some("fixture-session.json")).is_empty()
+        );
+    }
+
+    for (container, cut) in [
+        (Container::Macho, 0x300usize),
+        (Container::Pe, 0x100usize),
+        (Container::Elf, 0x80usize),
+    ] {
+        let fixture = Fixture::new();
+        let mut truncated = container_bytes(container);
+        truncated.truncate(cut);
+        let binary = fixture.home.join("agy-truncated-binary");
+        write_test_binary_bytes(&binary, &truncated);
+        write_pb(
+            &fixture,
+            &encrypted_sample_pb(fixture.now_ms - 1000, PB_TEST_KEY),
+        );
+        let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+        assert_no_pb_metrics(&captured);
+        assert!(
+            user_cache_files(&fixture.home, Some("pb"), Some("fixture-session.json")).is_empty()
+        );
+    }
+}
+
+#[test]
+fn pb_encrypted_multistep_metrics_and_breakdown() {
+    let fixture = Fixture::new();
+    let binary = write_fixture_binary(&fixture, Container::Macho);
+    let now = fixture.now_ms;
+    let payload = vec![0x5a; 2_097_153];
+    let done_one = encode_pb_step(
+        15,
+        3,
+        &[&encode_step(now - 10_000, 1_000, 9_000, 100, false)],
+        &[(19, payload.as_slice())],
+    );
+    let running = encode_pb_step(
+        15,
+        8,
+        &[&encode_timestamps(&[(1, now - 5_000), (6, now - 4_000)])],
+        &[],
+    );
+    let partial = encode_pb_step(15, 5, &[&encode_retry_usage(400, 600, 0)], &[]);
+    let checkpoint = encode_pb_step(23, 0, &[], &[]);
+    let empty_done = encode_pb_step(15, 3, &[&[]], &[]);
+    let done_two = encode_pb_step(
+        15,
+        3,
+        &[&encode_step(now - 1_000, 100, 0, 900, false)],
+        &[(6, b"nested-subtrajectory"), (159, b"generic-step")],
+    );
+    let first_generator = encode_gen_metadata(999_999, 512_000, &[(Some(7), 999_999)], 0);
+    let last_generator = encode_gen_metadata(150_000, 512_000, &[(Some(7), 150_000)], 0);
+    let plaintext = encode_trajectory(
+        &[
+            &done_one,
+            &running,
+            &partial,
+            &checkpoint,
+            &empty_done,
+            &done_two,
+        ],
+        &[&first_generator, &last_generator],
+    );
+    write_pb(&fixture, &encrypt_pb(PB_TEST_KEY, &plaintext));
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_eq!(captured["output_style"]["name"], "3.1k used");
+    assert_eq!(captured["cost"]["total_api_duration_ms"], 6500);
+    let cache = &captured["prompt_cache"];
+    assert_eq!(cache["requests"], 2);
+    assert_eq!(cache["expected_rebuilds"], 1);
+    assert_eq!(cache["misses"], 0);
+    let ratio = cache["hit_ratio"].as_f64().unwrap();
+    assert!((ratio - 9000.0 / 10_100.0).abs() < 1e-9, "{ratio}");
+    assert_eq!(
+        captured["context_window"]["current_usage"],
+        json!({
+            "input_tokens": 100,
+            "output_tokens": 900,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        })
+    );
+    let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(bridge["turn"]["output_tokens"], 900);
+    assert_eq!(bridge["turn"]["tps"], 450.0);
+    assert_eq!(bridge["context"]["used"], 150_000);
+    assert_eq!(bridge["context"]["threshold"], 512_000);
+    assert_eq!(
+        bridge["context"]["categories"][0],
+        json!({"name": "Messages", "kind": "used", "tokens": 150_000})
+    );
+    let stored = pb_cache_value(&fixture.home, "fixture-session.json").expect("pb cache");
+    let steps = stored["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 6);
+    assert_eq!(steps[0][0], 0);
+    assert_eq!(steps[1][0], 1);
+    assert_eq!(steps[2][0], 2);
+    assert_eq!(steps[2][2], json!([400, 600, 0, 0, 0]));
+    assert_eq!(steps[3], json!([3, null]));
+    assert_eq!(steps[4], json!([0, [null, null, null], [0, 0, 0, 0, 0]]));
+    assert_eq!(steps[5][0], 0);
+    assert!(stored.to_string().len() < 10_000, "{stored}");
+}
+
+#[test]
+fn pb_key_cache_hit_invalidation_and_stale_retry() {
+    let fixture = Fixture::new();
+    let (binary, _pb_path, captured) = render_valid_encrypted_pb(&fixture, Container::Macho);
+    assert_simple_pb_metrics(&captured);
+    let cache_path = user_cache_files(&fixture.home, Some("pb"), Some("fixture-session.json"))
+        .pop()
+        .expect("pb cache");
+    fs::remove_file(&cache_path).unwrap();
+
+    // A warm key cache decrypts even when the binary content is corrupt.
+    let original = fs::read(&binary).unwrap();
+    rewrite_preserving_mtime(&binary, &vec![0; original.len()]);
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_simple_pb_metrics(&captured);
+
+    // A changed binary fingerprint drops the cached key.
+    let cache_path = user_cache_files(&fixture.home, Some("pb"), Some("fixture-session.json"))
+        .pop()
+        .expect("pb cache");
+    fs::remove_file(&cache_path).unwrap();
+    fs::write(&binary, vec![0; 128]).unwrap();
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_no_pb_metrics(&captured);
+
+    // A stale cached key triggers one re-extraction and a successful retry.
+    let fixture = Fixture::new();
+    let (binary, _pb_path, captured) = render_valid_encrypted_pb(&fixture, Container::Macho);
+    assert_simple_pb_metrics(&captured);
+    let cache_path = user_cache_files(&fixture.home, Some("pb"), Some("fixture-session.json"))
+        .pop()
+        .expect("pb cache");
+    fs::remove_file(&cache_path).unwrap();
+    let mut patched = fs::read(&binary).unwrap();
+    let offset = find_bytes(&patched, PB_TEST_KEY).expect("embedded key");
+    patched[offset..offset + 32].copy_from_slice(PB_WRONG_KEY);
+    rewrite_preserving_mtime(&binary, &patched);
+    write_pb(
+        &fixture,
+        &encrypted_sample_pb(fixture.now_ms - 1000, PB_WRONG_KEY),
+    );
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_simple_pb_metrics(&captured);
+    let key_cache = key_cache_value(&fixture.home).expect("key cache");
+    assert_eq!(key_cache["key_hex"], json!(hex_text(PB_WRONG_KEY)));
+}
+
+#[test]
+fn pb_cache_hit_invalidation_and_collision_guard() {
+    let fixture = Fixture::new();
+    let (binary, first_pb, captured) = render_valid_encrypted_pb(&fixture, Container::Macho);
+    assert_simple_pb_metrics(&captured);
+
+    // A warm hit ignores corrupt file bytes when the fingerprint still matches.
+    let length = fs::metadata(&first_pb).unwrap().len() as usize;
+    rewrite_preserving_mtime(&first_pb, &vec![0; length]);
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_simple_pb_metrics(&captured);
+
+    // A newer .pb invalidates the cache and re-decodes.
+    let replacement = {
+        let metadata = encode_step(fixture.now_ms - 1000, 500, 0, 250, false);
+        let step = encode_pb_step(15, 3, &[&metadata], &[]);
+        encode_trajectory(&[&step], &[])
+    };
+    write_pb(&fixture, &encrypt_pb(PB_TEST_KEY, &replacement));
+    set_file_modified_ms(&pb_path(&fixture), fixture.now_ms + 5_000);
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_eq!(captured["output_style"]["name"], "750 used");
+    assert_eq!(captured["prompt_cache"]["requests"], 1);
+    assert_eq!(captured["cost"]["total_api_duration_ms"], 3250);
+
+    // "fixture-!session" shares the safe session key with "fixture-session".
+    let mut other = fixture.input("Gemini Fixture");
+    other["session_id"] = json!("fixture-!session");
+    let other_pb = fixture.conversations.join("fixture-!session.pb");
+    let other_plain = {
+        let metadata = encode_step(fixture.now_ms - 1000, 5_000, 0, 500, false);
+        let step = encode_pb_step(15, 3, &[&metadata], &[]);
+        encode_trajectory(&[&step], &[])
+    };
+    fs::write(&other_pb, encrypt_pb(PB_TEST_KEY, &other_plain)).unwrap();
+    set_file_modified_ms(&other_pb, fixture.now_ms + 10_000);
+    let captured = render_pb_with_binary(&fixture, &binary, &other);
+    assert_eq!(captured["output_style"]["name"], "5.5k used");
+    let shared = user_cache_files(&fixture.home, Some("pb"), Some("fixture-session.json"));
+    assert_eq!(shared.len(), 1);
+    assert_eq!(
+        read_json(&shared[0])["path"],
+        json!(other_pb.to_string_lossy())
+    );
+
+    // The first session must reject the other session's cache path.
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_eq!(captured["output_style"]["name"], "750 used");
+    assert_eq!(
+        read_json(&shared[0])["path"],
+        json!(first_pb.to_string_lossy())
+    );
+}
+
+#[test]
+fn pb_cache_malformed_upgrade_and_live_refold() {
+    let fixture = Fixture::new();
+    let binary = write_fixture_binary(&fixture, Container::Macho);
+    write_pb(
+        &fixture,
+        &encrypted_sample_pb(fixture.now_ms - 1000, PB_TEST_KEY),
+    );
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_simple_pb_metrics(&captured);
+    let cache_path = user_cache_files(&fixture.home, Some("pb"), Some("fixture-session.json"))
+        .pop()
+        .expect("pb cache");
+    for corruption in ["version", "steps", "usage", "breakdown", "fingerprint"] {
+        let mut malformed = read_json(&cache_path);
+        match corruption {
+            "version" => malformed["v"] = json!(2),
+            "steps" => malformed["steps"] = json!("invalid"),
+            "usage" => malformed["steps"][0][2] = json!([1, 2]),
+            "breakdown" => malformed["breakdown"] = json!([1, 2]),
+            _ => malformed["fp"] = json!([0, 0, 0, 0, 0]),
+        }
+        fs::write(&cache_path, malformed.to_string()).unwrap();
+        let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+        assert_simple_pb_metrics(&captured);
+        assert_eq!(read_json(&cache_path)["v"], 1, "{corruption}");
+    }
+
+    // A cache written without a bridge still serves a later breakdown request.
+    let fixture = Fixture::new();
+    fs::remove_dir_all(&fixture.ccline).unwrap();
+    let (binary, _pb_path, captured) = render_valid_encrypted_pb(&fixture, Container::Macho);
+    assert_simple_pb_metrics(&captured);
+    assert!(!fixture.ccline.join("bridge").exists());
+    remove_key_caches(&fixture.home);
+    fs::remove_file(&binary).unwrap();
+    fs::create_dir_all(&fixture.ccline).unwrap();
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_simple_pb_metrics(&captured);
+    let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(bridge["context"]["used"], 150_000);
+    assert_eq!(bridge["context"]["threshold"], 512_000);
+
+    // Cached steps refold with the current clock instead of frozen metrics.
+    let fixture = Fixture::new();
+    let (binary, _pb_path, captured) = render_valid_encrypted_pb(&fixture, Container::Macho);
+    assert_simple_pb_metrics(&captured);
+    let cache_path = user_cache_files(&fixture.home, Some("pb"), Some("fixture-session.json"))
+        .pop()
+        .expect("pb cache");
+    let mut aging = read_json(&cache_path);
+    let now = fixture.now_ms;
+    aging["steps"] = json!([
+        [
+            0,
+            [now - 321_250, now - 320_000, now - 320_000],
+            [1_200_000, 100, 1_200_000, 0, 0]
+        ],
+        [
+            0,
+            [now - 301_250, now - 300_000, now - 300_000],
+            [1_200_000, 100, 0, 0, 0]
+        ],
+    ]);
+    aging["breakdown"] = Value::Null;
+    fs::write(&cache_path, aging.to_string()).unwrap();
+    remove_key_caches(&fixture.home);
+    fs::remove_file(&binary).unwrap();
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    let cause = captured["prompt_cache"]["last_miss_cause"]["causes"][0]
+        .as_str()
+        .unwrap();
+    assert!(cause.contains("5m ago missed 1.2M"), "{cause}");
+}
+
+#[test]
+fn pb_dual_format_selection_and_no_sibling_fallback() {
+    let fixture = Fixture::new();
+    let sample = sample_pb_plaintext(fixture.now_ms - 1000);
+    let captured = render_dual_format(&fixture, false, false, Some(&sample), (None, None, None));
+    assert_simple_pb_metrics(&captured);
+
+    let fixture = Fixture::new();
+    let captured = render_dual_format(&fixture, false, true, None, (None, None, None));
+    assert_db_metrics(&captured);
+
+    let fixture = Fixture::new();
+    let now = fixture.now_ms;
+    let sample = sample_pb_plaintext(now - 1000);
+    let captured = render_dual_format(
+        &fixture,
+        true,
+        true,
+        Some(&sample),
+        (Some(now - 50_000), Some(now - 40_000), Some(now)),
+    );
+    assert_simple_pb_metrics(&captured);
+
+    let fixture = Fixture::new();
+    let now = fixture.now_ms;
+    let sample = sample_pb_plaintext(now - 1000);
+    let captured = render_dual_format(
+        &fixture,
+        true,
+        true,
+        Some(&sample),
+        (Some(now - 50_000), Some(now + 10_000), Some(now)),
+    );
+    assert_db_metrics(&captured);
+
+    let fixture = Fixture::new();
+    let now = fixture.now_ms;
+    let sample = sample_pb_plaintext(now - 1000);
+    let captured = render_dual_format(
+        &fixture,
+        false,
+        true,
+        Some(&sample),
+        (Some(now + 5_000), None, Some(now)),
+    );
+    assert_db_metrics(&captured);
+
+    let fixture = Fixture::new();
+    let now = fixture.now_ms;
+    let sample = sample_pb_plaintext(now - 1000);
+    let captured = render_dual_format(
+        &fixture,
+        false,
+        true,
+        Some(&sample),
+        (Some(now - 10_000), None, Some(now - 10_000)),
+    );
+    assert_db_metrics(&captured);
+
+    let fixture = Fixture::new();
+    let now = fixture.now_ms;
+    let captured = render_dual_format(
+        &fixture,
+        false,
+        true,
+        Some(b"not a protobuf payload"),
+        (Some(now - 50_000), None, Some(now)),
+    );
+    assert_no_pb_metrics(&captured);
+
+    let fixture = Fixture::new();
+    let now = fixture.now_ms;
+    let bridge = fixture.ccline.join("bridge/fixture-session.json");
+    fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+    fs::write(&bridge, "{\"stale\":true}").unwrap();
+    let db_path = fixture.conversations.join("fixture-session.db");
+    fs::write(&db_path, b"not a sqlite database").unwrap();
+    set_file_modified_ms(&db_path, now);
+    write_pb(&fixture, &sample_pb_plaintext(now - 1000));
+    set_file_modified_ms(&pb_path(&fixture), now - 50_000);
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert_no_pb_metrics(&captured);
+    assert!(!bridge.exists());
+}
+
+fn assert_plaintext_rejected(bytes: &[u8]) {
+    let fixture = Fixture::new();
+    write_pb(&fixture, bytes);
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert_no_pb_metrics(&captured);
+    assert!(user_cache_files(&fixture.home, Some("pb"), Some("fixture-session.json")).is_empty());
+}
+
+#[test]
+fn pb_rejects_malformed_plaintext_and_wrong_key() {
+    let truncated_varint = vec![0x0a];
+    assert_plaintext_rejected(&truncated_varint);
+
+    let mut out_of_bounds = Vec::new();
+    proto_bytes(&mut out_of_bounds, 1, b"a");
+    out_of_bounds[1] = 5;
+    assert_plaintext_rejected(&out_of_bounds);
+
+    let mut trailing = sample_pb_plaintext(0);
+    trailing.push(0);
+    assert_plaintext_rejected(&trailing);
+
+    let mut wrong_wire = Vec::new();
+    proto_varint(&mut wrong_wire, 1, 1);
+    assert_plaintext_rejected(&wrong_wire);
+
+    let mut control_identifier = Vec::new();
+    proto_bytes(&mut control_identifier, 1, &[0x01]);
+    assert_plaintext_rejected(&control_identifier);
+
+    let mut long_identifier = Vec::new();
+    proto_bytes(&mut long_identifier, 1, &vec![b'a'; 257]);
+    assert_plaintext_rejected(&long_identifier);
+
+    let mut control_cascade = Vec::new();
+    proto_bytes(&mut control_cascade, 6, &[0x7f]);
+    assert_plaintext_rejected(&control_cascade);
+
+    let mut unknown_only = Vec::new();
+    proto_varint(&mut unknown_only, 99, 1);
+    assert_plaintext_rejected(&unknown_only);
+
+    let fixture = Fixture::new();
+    let binary = write_fixture_binary(&fixture, Container::Macho);
+    write_pb(
+        &fixture,
+        &encrypted_sample_pb(fixture.now_ms - 1000, PB_WRONG_KEY),
+    );
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_no_pb_metrics(&captured);
+    assert!(user_cache_files(&fixture.home, Some("pb"), Some("fixture-session.json")).is_empty());
+
+    let fixture = Fixture::new();
+    let mut short = Vec::new();
+    proto_bytes(&mut short, 1, b"x");
+    assert!(short.len() < 28);
+    write_pb(&fixture, &short);
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert!(captured.get("prompt_cache").is_none());
+    assert!(captured["cost"].get("total_api_duration_ms").is_none());
+    let cache = pb_cache_value(&fixture.home, "fixture-session.json")
+        .expect("short plaintext pb should be cached");
+    assert_eq!(cache["steps"], json!([]));
+}
+
+#[test]
+fn pb_decrypts_independent_aes_gcm_vector() {
+    let fixture = Fixture::new();
+    let binary = write_fixture_binary(&fixture, Container::Macho);
+    let vector = concat!(
+        "a1a2a3a4a5a6a7a8a9aaabac57bdca4fd8219a46bed8307339ed9a6b34a23689",
+        "69666b25cb659a01252bfe129ce13cbbaf3217cbc17cdf6ccd4d67b183395b45",
+        "8daecfec29f671bdc8a63c8cbd24920e49ab94f4b0ce52463d664c8039d8c678",
+        "bc7b6d7f03da825337f1a5fa11c55ef204f1575daef90e3b71be6acc64d6a0c9",
+        "8c41f839d51614c7f6944af4c78b53d2bc91c06d6409545205c2dbb7c59343a0",
+        "887d8b5a8696a5a2d5b46ae0185706f4f9c170fc5fea5ee24f0e92435887766e",
+        "42d059c0e2ec36ee4f9d77df1d77d2a426f3b1d2c76e4968401c805098966c0a",
+        "5fbd239502d9679706142b9e34883eac3eedbd85b8d8f303ef5f9693b3ea27a5",
+        "7547a506f36f472d2be5682b412e21315c228e8ebe8b8ae01a5051a85866d7f7",
+        "20ff0093fae3024912f52bef5b75c3f41bb1dec22d38def526e4bc09ddc198a3",
+        "c71a874244bfa441ac8708a2b414dbb368848f8799a0327641daf7526b93b121",
+        "2d9eee3d57815b215666b7b7ca3d4065acaa32dcc1b8a46a3fe0aea92db3f4da",
+        "930df00481a696ff9fb35b9060242e9e3f486e01738c4f2898f2f092fa130b2f",
+        "26684d987d5dc0793126c0ecf70b6670b84b8c3837f8193d33d29aacab522c25",
+        "69966c4f2d55267746399f17d95852f8f2179b4136e0ba899b0008ad80bc46d0",
+        "60d0b91f08595d74b2ae6f531c61fb7ed68c3cf743a05f5f513917e2177b3dde",
+        "362c4f06f5410d7683fc308dff27bab3646e9c16004ce49c330e0936f5d47493",
+        "61375f944bb23e000fa5b51fad0e8a61425f58e1bd1641821121a3182b559207",
+        "7ec23304ea22dfca9bd9936d1e802389552cdae373f15c2538411af3e326a7be",
+        "2edfa7093cb34981e91f847c9225ba782754176429e4fedc2d0ebd7e05a859c7",
+        "afcc6de01ec90eb4f5ee3c65f4020fd59b2be248e8ae50052291ebff06f50880",
+        "b26947fa854a91f63610cc5b60d528a7a5f50ab08f79ae650a18e9524ffe356e",
+        "ea101bddff8224cd28c5c7297445f7bcbf6892948b3c5059dc86d82947f0db40",
+        "2d1b857630b731bf28e4df2fbd35f7eb359da83031987d5094ff3966546771da",
+        "eed187487b3f15479de9f7b5965901acf9d840cd1a11daedd9892194c14b11a5",
+        "5fa4d1b86aac32a651ccc4e4186de8d6311c05903cb4ff0cf8dfe29c58881a94",
+        "d3757adc8f9de7cece60ea0a9a3911f167d2dcf6fb28543a4771c510de6c110b",
+        "b66ee8ac10f6cc0e5688858d2ed41532f7ef00c67a63eae66626dc8d4af548a4",
+        "851ba08cd4e23ac3b8178aaeeb061b8d02821567aa070124ef8500a001d9012d",
+        "0a98a69229d3ede0181564d038b0b8c753526f7fd87b5b2349097a1053f04454",
+        "5259c004d92a549c624ab06a887e23d0eebfa396b4514367f4a1d25a969883e3",
+        "63a4ba336a7c0ff55fbbfa3c56804b85670064f42d38ae8995c30eda7fc44e23",
+        "db160421c044b62d2429b60d0a9891264848ad212b79d906f52824e02c81f659",
+        "bff3b27ad0993d06f311",
+    );
+    write_pb(&fixture, &hex_bytes(vector));
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_simple_pb_metrics(&captured);
+}
+
+#[test]
+fn pb_and_sqlite_metrics_parity() {
+    let pb_fixture = Fixture::new();
+    let db_fixture = Fixture::new();
+    let now = pb_fixture.now_ms;
+    let payload = vec![0x5a; 2_097_153];
+    let normal = encode_step(now - 10_000, 1_000, 9_000, 100, false);
+    let split_timestamps =
+        encode_timestamps(&[(1, now - 8_250), (6, now - 7_000), (7, now - 5_000)]);
+    let mut split_usage = Vec::new();
+    proto_bytes(&mut split_usage, 9, &encode_usage(2_000, 0, 300, false));
+    let mut merged = split_timestamps.clone();
+    merged.extend_from_slice(&split_usage);
+    let oversized = vec![0u8; 1_048_577];
+    let mut partial = encode_timestamps(&[(1, now - 3_000)]);
+    partial.extend_from_slice(&encode_retry_usage(500, 0, 0));
+    let done_last = encode_step(now - 1_000, 100, 0, 900, false);
+    let nested = {
+        let mut metadata = Vec::new();
+        proto_bytes(&mut metadata, 9, &encode_usage(50_000_000, 0, 0, false));
+        let step = encode_pb_step(15, 3, &[&metadata], &[]);
+        encode_trajectory(&[&step], &[])
+    };
+    let steps = [
+        encode_pb_step(15, 3, &[&normal], &[(19, payload.as_slice())]),
+        encode_pb_step(15, 3, &[&split_timestamps, &split_usage], &[]),
+        encode_pb_step(15, 3, &[], &[]),
+        encode_pb_step(15, 3, &[&oversized], &[]),
+        encode_pb_step(15, 5, &[&partial], &[]),
+        encode_pb_step(23, 0, &[], &[]),
+        encode_pb_step(15, 3, &[&done_last], &[(6, nested.as_slice())]),
+    ];
+    let step_refs: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
+    let first_generator = encode_gen_metadata(999_999, 512_000, &[(Some(7), 999_999)], 0);
+    let last_generator = encode_gen_metadata(150_000, 512_000, &[(Some(7), 150_000)], 0);
+    let plaintext = encode_trajectory(&step_refs, &[&first_generator, &last_generator]);
+    write_pb(&pb_fixture, &encrypt_pb(PB_TEST_KEY, &plaintext));
+    let pb_binary = write_fixture_binary(&pb_fixture, Container::Macho);
+    let pb_captured =
+        render_pb_with_binary(&pb_fixture, &pb_binary, &pb_fixture.input("Gemini Fixture"));
+
+    let conn = db_fixture.database(false);
+    insert_step(&conn, 1, 15, 3, &normal);
+    insert_step(&conn, 2, 15, 3, &merged);
+    conn.execute("INSERT INTO steps VALUES (3, 15, 3, NULL)", [])
+        .unwrap();
+    insert_step(&conn, 4, 15, 3, &oversized);
+    insert_step(&conn, 5, 15, 5, &partial);
+    conn.execute("INSERT INTO steps VALUES (6, 23, 0, NULL)", [])
+        .unwrap();
+    insert_step(&conn, 7, 15, 3, &done_last);
+    add_gen_metadata(&conn, 1, &last_generator);
+    drop(conn);
+    let db_captured = db_fixture.render_json(&db_fixture.input("Gemini Fixture"));
+
+    for key in ["prompt_cache", "cost", "output_style"] {
+        assert_eq!(pb_captured[key], db_captured[key], "{key}");
+    }
+    assert_eq!(
+        pb_captured["context_window"]["current_usage"],
+        db_captured["context_window"]["current_usage"]
+    );
+    let pb_bridge = read_json(pb_fixture.ccline.join("bridge/fixture-session.json"));
+    let db_bridge = read_json(db_fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(pb_bridge["context"], db_bridge["context"]);
+    assert_eq!(pb_bridge["turn"], db_bridge["turn"]);
+}
+
+#[test]
+fn pb_permanent_failures_delete_existing_bridge() {
+    for (name, bytes) in [
+        ("tampered-j0", empty_encrypted_pb(PB_TEST_KEY, false)),
+        ("corrupt-ciphertext", encrypt_pb(PB_TEST_KEY, b"garbage")),
+    ] {
+        let fixture = Fixture::new();
+        let bridge = fixture.ccline.join("bridge/fixture-session.json");
+        fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+        fs::write(&bridge, "{\"stale\":true}").unwrap();
+        let binary = write_fixture_binary(&fixture, Container::Macho);
+        write_pb(&fixture, &bytes);
+        let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+        assert_no_pb_metrics(&captured);
+        assert!(!bridge.exists(), "{name}");
+    }
+
+    let fixture = Fixture::new();
+    let bridge = fixture.ccline.join("bridge/fixture-session.json");
+    fs::create_dir_all(bridge.parent().unwrap()).unwrap();
+    fs::write(&bridge, "{\"stale\":true}").unwrap();
+    fs::create_dir(pb_path(&fixture)).unwrap();
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert_no_pb_metrics(&captured);
+    assert!(!bridge.exists());
+}
+
+#[test]
+fn pb_elf_rela_alignment_after_one_mib() {
+    let fixture = Fixture::new();
+    let binary = write_fixture_binary_with(
+        &fixture,
+        Container::Elf,
+        Corruptions {
+            large_rela: true,
+            ..Corruptions::default()
+        },
+    );
+    write_pb(
+        &fixture,
+        &encrypted_sample_pb(fixture.now_ms - 1000, PB_TEST_KEY),
+    );
+    let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
+    assert_simple_pb_metrics(&captured);
+}
+
+#[test]
+#[cfg(unix)]
+fn pb_plaintext_fallback_survives_unreadable_agy_bin() {
+    if !can_test_permissions() {
+        eprintln!("skipping: cannot test permissions as root");
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let blocked = fixture.home.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    let binary = blocked.join("agy");
+    fs::write(&binary, b"not a binary").unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    write_pb(&fixture, &sample_pb_plaintext(fixture.now_ms - 1000));
+    let mut command = fixture.command(&[]);
+    command.env("AGY_BIN", &binary);
+    let output = run_command(command, &fixture.input("Gemini Fixture"));
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let captured = read_json(fixture.capture_path());
+    assert_simple_pb_metrics(&captured);
 }
 
 mod ccline_integration {

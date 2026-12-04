@@ -1,24 +1,32 @@
 //! Read-only SQLite access and protobuf decoding for session steps and context breakdowns.
-use rusqlite::blob::Blob;
 use rusqlite::{Connection, DatabaseName, ErrorCode, OpenFlags, Result};
 use std::fs;
+use std::io;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
+/// Largest `gen_metadata` blob read inline (2 MiB).
 const BREAKDOWN_INLINE_LIMIT: i64 = 2_097_152;
+/// Largest chat-start metadata payload accepted (1 MiB).
 const CHAT_START_LIMIT: usize = 1_048_576;
+/// Maximum serialized protobuf byte length allowed for one step's metadata payload (1 MiB).
+pub(crate) const STEP_METADATA_LIMIT: usize = 1_048_576;
 /// Maximum protobuf field headers scanned per blob.
 const BLOB_HEADER_LIMIT: usize = 16_384;
 
+/// Token usage and category split for one context window.
 #[derive(Default)]
 pub(crate) struct ContextBreakdown {
+    /// Estimated tokens in use.
     pub(crate) estimated_tokens_used: Option<u64>,
+    /// Context window size when known.
     pub(crate) max_context_tokens: Option<u64>,
     /// `[system_prompt, system_tools, memory_files, mcp_tools, skills, custom_agents, messages]`.
     pub(crate) categories: [u64; 7],
 }
 
+/// Timestamps and token usage decoded from one step.
 #[derive(Default)]
 pub(crate) struct StepMetadata {
     /// `[created_ms, viewable_ms, finished_ms]` in Unix milliseconds.
@@ -27,7 +35,7 @@ pub(crate) struct StepMetadata {
     pub(crate) usage: [u64; 5],
 }
 
-/// Classifies SQLite step rows for metrics.
+/// Classifies SQLite and protobuf steps for metrics.
 #[derive(Clone, Copy)]
 pub(crate) enum StepKind {
     /// Completed planner step.
@@ -40,21 +48,24 @@ pub(crate) enum StepKind {
     Checkpoint,
 }
 
-/// Decoded SQLite step row.
+/// Maps a step's numeric `step_type` and `status` values to a [`StepKind`].
+pub(crate) fn classify_step(step_type: u64, status: u64) -> Option<StepKind> {
+    match (step_type, status) {
+        (15, 3) => Some(StepKind::Done),
+        (15, 8) => Some(StepKind::Running),
+        (15, 5..=7) => Some(StepKind::Partial),
+        (23, _) => Some(StepKind::Checkpoint),
+        _ => None,
+    }
+}
+
+/// Decoded session step from SQLite or a `.pb` file.
 pub(crate) struct Step {
+    /// Classified step kind.
     pub(crate) kind: StepKind,
     /// `None` when the metadata blob is absent, exceeds 1 MiB, or fails to decode.
     pub(crate) metadata: Option<StepMetadata>,
 }
-
-fn inspect_file(path: &Path) -> Result<Option<fs::Metadata>> {
-    match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => Ok(Some(metadata)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        _ => Err(rusqlite::Error::InvalidPath(path.to_path_buf())),
-    }
-}
-
 fn build_immutable_sqlite_uri(path: &Path) -> Option<String> {
     let absolute = std::path::absolute(path).ok()?;
     let raw = absolute.to_str()?;
@@ -85,7 +96,8 @@ fn build_immutable_sqlite_uri(path: &Path) -> Option<String> {
     Some(format!("{prefix}{encoded}?immutable=1"))
 }
 
-fn decode_varint(cursor: &mut &[u8]) -> Option<u64> {
+/// Reads one unsigned 64-bit protobuf varint (at most 10 bytes) and advances `cursor`.
+pub(crate) fn decode_varint(cursor: &mut &[u8]) -> Option<u64> {
     let mut value = 0;
     for shift in (0..70).step_by(7) {
         let (&byte, rest) = cursor.split_first()?;
@@ -98,7 +110,8 @@ fn decode_varint(cursor: &mut &[u8]) -> Option<u64> {
     None
 }
 
-fn decode_proto_field<'a>(cursor: &mut &'a [u8]) -> Option<(u64, u8, u64, &'a [u8])> {
+/// Decodes one protobuf field from `cursor` without copying into `(field_number, wire_type, varint_value, payload_bytes)`.
+pub(crate) fn decode_proto_field<'a>(cursor: &mut &'a [u8]) -> Option<(u64, u8, u64, &'a [u8])> {
     let key = decode_varint(cursor)?;
     (key >> 3 != 0).then_some(())?;
     let wire_type = (key & 7) as u8;
@@ -153,13 +166,16 @@ fn decode_usage(mut bytes: &[u8], usage: &mut [u64; 5]) -> Option<()> {
     Some(())
 }
 
-/// Decodes `CortexStepMetadata` timestamps and token usage.
+/// Merges one step-metadata protobuf chunk (`blob`) into `metadata`.
 ///
-/// Wire tags: timestamps `1`, `6`, `7` (`1` seconds, `2` nanoseconds);
-/// usage `f9` or fallback `f28.f2` (`2` input, `3` output, `5` cached, `9` thinking, `10` response).
-fn decode_step_metadata(mut blob: &[u8]) -> Option<StepMetadata> {
-    let mut metadata = StepMetadata::default();
-    let mut fallback_usage = [0; 5];
+/// Timestamps arrive at fields 1, 6, and 7, and primary usage arrives at field 9.
+/// Nested fallback usage (fields 28 -> 2) lands in `fallback_usage` so the caller
+/// can apply it when primary usage stays zero.
+pub(crate) fn decode_step_metadata_into(
+    mut blob: &[u8],
+    metadata: &mut StepMetadata,
+    fallback_usage: &mut [u64; 5],
+) -> Option<()> {
     while !blob.is_empty() {
         let (field_id, wire_type, _, bytes) = decode_proto_field(&mut blob)?;
         match (field_id, wire_type) {
@@ -181,23 +197,19 @@ fn decode_step_metadata(mut blob: &[u8]) -> Option<StepMetadata> {
                 while !container.is_empty() {
                     let (nested_id, nested_wire, _, nested) = decode_proto_field(&mut container)?;
                     if (nested_id, nested_wire) == (2, 2) {
-                        decode_usage(nested, &mut fallback_usage)?;
+                        decode_usage(nested, fallback_usage)?;
                     }
                 }
             }
             _ => {}
         }
     }
-    if metadata.usage == [0; 5] {
-        metadata.usage = fallback_usage;
-    }
-    Some(metadata)
+    Some(())
 }
 
-/// Decodes `ContextWindowMetadata` (`f10`) inside `ChatStartMetadata` (`f9`).
+/// Decodes context-window usage from field 10 inside a chat-start metadata payload (field 9).
 ///
-/// Wire tags: `1` used tokens, `4` maximum tokens, `3 -> 1 -> (2 category, 4 tokens)`.
-/// Categories `0` and `1` map to slot `0`; `2..=7` map to slots `1..=6`.
+/// Maps categories `0..=7` into [`ContextBreakdown::categories`].
 fn decode_chat_start_metadata(mut blob: &[u8]) -> Option<ContextBreakdown> {
     let mut breakdown = ContextBreakdown::default();
     while !blob.is_empty() {
@@ -247,63 +259,152 @@ fn decode_chat_start_metadata(mut blob: &[u8]) -> Option<ContextBreakdown> {
     .then_some(breakdown)
 }
 
-fn find_blob_field(
-    blob: &Blob<'_>,
-    mut offset: usize,
-    end: usize,
-    target_field: u64,
-    remaining_fields: &mut usize,
-) -> Option<(usize, usize)> {
-    // Two 10-byte varints (tag plus length or value) fit in 24 bytes.
-    let mut header = [0u8; 24];
-    while offset < end {
-        if *remaining_fields == 0 {
-            return None;
-        }
-        *remaining_fields -= 1;
+/// One protobuf field header with its payload position and next field offset.
+pub(crate) struct ProtoHeader {
+    /// Field number (`key >> 3`).
+    pub(crate) field: u64,
+    /// Wire type (`key & 7`).
+    pub(crate) wire: u8,
+    /// Varint value for wire type `0`.
+    pub(crate) value: u64,
+    /// Byte offset of the payload in the `read_at` stream.
+    pub(crate) payload_start: u64,
+    /// Payload length in bytes (`0` for varint wire type `0`).
+    pub(crate) payload_len: u64,
+    /// Byte offset of the following field in the `read_at` stream.
+    pub(crate) next: u64,
+}
 
-        let window = (end - offset).min(header.len());
-        let read = blob.read_at(&mut header[..window], offset).ok()?;
-        if read == 0 {
-            return None;
-        }
+/// Reads one protobuf field header at `offset` within `end`.
+///
+/// Malformed or out-of-bounds headers yield `Ok(None)`.
+/// A `read_at` failure yields `Err`.
+pub(crate) fn read_proto_header_at(
+    read_at: &mut dyn FnMut(u64, &mut [u8]) -> io::Result<usize>,
+    offset: u64,
+    end: u64,
+) -> io::Result<Option<ProtoHeader>> {
+    if offset >= end {
+        return Ok(None);
+    }
+    let window = match usize::try_from((end - offset).min(24)) {
+        Ok(window) => window,
+        Err(_) => return Ok(None),
+    };
+    let mut header = [0u8; 24];
+    let read = read_at(offset, &mut header[..window])?;
+    if read == 0 || read > window {
+        return Ok(None);
+    }
+    let parsed = (|| {
         let mut cursor = &header[..read];
         let key = decode_varint(&mut cursor)?;
-        let field_id = key >> 3;
-        if field_id == 0 {
+        let field = key >> 3;
+        if field == 0 {
             return None;
         }
-        let wire_type = (key & 7) as u8;
-        match wire_type {
-            0 => {
-                decode_varint(&mut cursor)?;
-                offset = offset.checked_add(read - cursor.len())?;
-            }
-            1 | 5 => {
-                let fixed_len = if wire_type == 1 { 8 } else { 4 };
-                offset = offset
-                    .checked_add(read - cursor.len())?
-                    .checked_add(fixed_len)?;
-            }
-            2 => {
-                let payload_len = usize::try_from(decode_varint(&mut cursor)?).ok()?;
-                let payload_start = offset.checked_add(read - cursor.len())?;
-                let payload_end = payload_start.checked_add(payload_len)?;
-                if payload_end > end {
-                    return None;
-                }
-                if field_id == target_field {
-                    return Some((payload_start, payload_len));
-                }
-                offset = payload_end;
-            }
+        let wire = (key & 7) as u8;
+        let (value, payload_len) = match wire {
+            0 => (decode_varint(&mut cursor)?, 0),
+            1 => (0, 8),
+            2 => (0, decode_varint(&mut cursor)?),
+            5 => (0, 4),
             _ => return None,
-        }
-        if offset > end {
+        };
+        let header_len = u64::try_from(read - cursor.len()).ok()?;
+        let payload_start = offset.checked_add(header_len)?;
+        let next = payload_start.checked_add(payload_len)?;
+        if next > end {
             return None;
         }
+        Some(ProtoHeader {
+            field,
+            wire,
+            value,
+            payload_start,
+            payload_len,
+            next,
+        })
+    })();
+    Ok(parsed)
+}
+
+fn find_field_at(
+    read_at: &mut dyn FnMut(u64, &mut [u8]) -> io::Result<usize>,
+    mut offset: u64,
+    end: u64,
+    target_field: u64,
+    remaining_fields: &mut usize,
+) -> io::Result<Option<(u64, u64)>> {
+    while offset < end {
+        if *remaining_fields == 0 {
+            return Ok(None);
+        }
+        *remaining_fields -= 1;
+        let Some(header) = read_proto_header_at(read_at, offset, end)? else {
+            return Ok(None);
+        };
+        if header.field == target_field && header.wire == 2 {
+            return Ok(Some((header.payload_start, header.payload_len)));
+        }
+        offset = header.next;
     }
-    None
+    Ok(None)
+}
+
+/// Fills `dst` from `read_at` starting at `offset`.
+///
+/// Short reads and offset overflows produce `Ok(None)` instead of an error.
+pub(crate) fn read_exact_at(
+    read_at: &mut dyn FnMut(u64, &mut [u8]) -> io::Result<usize>,
+    mut offset: u64,
+    dst: &mut [u8],
+) -> io::Result<Option<()>> {
+    let mut written = 0;
+    while written < dst.len() {
+        let read = read_at(offset, &mut dst[written..])?;
+        if read == 0 || read > dst.len() - written {
+            return Ok(None);
+        }
+        written += read;
+        let Some(next) = offset.checked_add(read as u64) else {
+            return Ok(None);
+        };
+        offset = next;
+    }
+    Ok(Some(()))
+}
+
+/// Reads a [`ContextBreakdown`] from length-delimited fields `1 -> 9` within `[start, end)`.
+pub(crate) fn read_context_breakdown_at(
+    read_at: &mut dyn FnMut(u64, &mut [u8]) -> io::Result<usize>,
+    start: u64,
+    end: u64,
+) -> io::Result<Option<ContextBreakdown>> {
+    let mut remaining_fields = BLOB_HEADER_LIMIT;
+    let Some((f1_start, f1_len)) = find_field_at(read_at, start, end, 1, &mut remaining_fields)?
+    else {
+        return Ok(None);
+    };
+    let Some(f1_end) = f1_start.checked_add(f1_len) else {
+        return Ok(None);
+    };
+    let Some((f9_start, f9_len)) =
+        find_field_at(read_at, f1_start, f1_end, 9, &mut remaining_fields)?
+    else {
+        return Ok(None);
+    };
+    if f9_len > CHAT_START_LIMIT as u64 {
+        return Ok(None);
+    }
+    let Some(len) = usize::try_from(f9_len).ok() else {
+        return Ok(None);
+    };
+    let mut f9_buf = vec![0u8; len];
+    if read_exact_at(read_at, f9_start, &mut f9_buf)?.is_none() {
+        return Ok(None);
+    }
+    Ok(decode_chat_start_metadata(&f9_buf))
 }
 
 /// Reads `gen_metadata` wire path `1 -> 9` inline (`<= 2 MiB`) or with `blob_open`.
@@ -321,37 +422,53 @@ fn read_context_breakdown(connection: &Connection) -> Option<ContextBreakdown> {
         return None;
     }
     if data_len <= BREAKDOWN_INLINE_LIMIT {
-        let mut slice = row.get_ref(2).ok()?.as_blob().ok()?;
-        while !slice.is_empty() {
-            let (field_id, wire_type, _, mut model_bytes) = decode_proto_field(&mut slice)?;
-            if field_id != 1 || wire_type != 2 {
-                continue;
-            }
-            while !model_bytes.is_empty() {
-                let (inner_id, inner_wire, _, start_bytes) = decode_proto_field(&mut model_bytes)?;
-                if inner_id == 9 && inner_wire == 2 {
-                    return decode_chat_start_metadata(start_bytes);
-                }
-            }
-            return None;
-        }
-        return None;
+        let slice = row.get_ref(2).ok()?.as_blob().ok()?;
+        let len = u64::try_from(slice.len()).ok()?;
+        let mut read_at = |offset: u64, bytes: &mut [u8]| -> io::Result<usize> {
+            let start = usize::try_from(offset).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "gen_metadata blob offset overflows usize",
+                )
+            })?;
+            let end = start.checked_add(bytes.len()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "gen_metadata blob range overflow",
+                )
+            })?;
+            let part = slice.get(start..end).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "gen_metadata blob range exceeds payload",
+                )
+            })?;
+            bytes.copy_from_slice(part);
+            Ok(part.len())
+        };
+        return read_context_breakdown_at(&mut read_at, 0, len)
+            .ok()
+            .flatten();
     }
     drop(rows);
     drop(statement);
     let blob = connection
         .blob_open(DatabaseName::Main, "gen_metadata", "data", rowid, true)
         .ok()?;
-    let mut remaining_fields = BLOB_HEADER_LIMIT;
-    let (f1_start, f1_len) = find_blob_field(&blob, 0, blob.len(), 1, &mut remaining_fields)?;
-    let f1_end = f1_start.checked_add(f1_len)?;
-    let (f9_start, f9_len) = find_blob_field(&blob, f1_start, f1_end, 9, &mut remaining_fields)?;
-    if f9_len > CHAT_START_LIMIT {
-        return None;
-    }
-    let mut f9_buf = vec![0u8; f9_len];
-    blob.read_at_exact(&mut f9_buf, f9_start).ok()?;
-    decode_chat_start_metadata(&f9_buf)
+    let blob_len = u64::try_from(blob.len()).ok()?;
+    let mut read_at = |offset: u64, bytes: &mut [u8]| -> io::Result<usize> {
+        let offset = usize::try_from(offset).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "gen_metadata blob offset overflows usize",
+            )
+        })?;
+        blob.read_at(bytes, offset)
+            .map_err(|error| io::Error::other(error.to_string()))
+    };
+    read_context_breakdown_at(&mut read_at, 0, blob_len)
+        .ok()
+        .flatten()
 }
 
 /// Matches `SQLITE_BUSY` and `SQLITE_LOCKED`.
@@ -364,32 +481,18 @@ pub(crate) fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
 
 /// Streams [`Step`] rows in `idx` order and optionally reads [`ContextBreakdown`].
 ///
-/// Uses `?immutable=1` initially only when no `-wal` file exists, and retries immutably after
-/// a non-busy error only when an initially empty `-wal` still reads empty.
+/// Uses `?immutable=1` on the first open only when no `-wal` file exists.
+/// Retries immutably after a non-busy error only if an empty `-wal` still reads empty.
 pub(crate) fn fold_session_steps<T>(
     path: &Path,
+    wal_metadata: Option<fs::Metadata>,
     read_breakdown: bool,
-    init: impl Fn(i64) -> T,
+    init: impl Fn() -> T,
     mut fold: impl FnMut(&mut T, Step),
 ) -> Result<Option<(T, Option<ContextBreakdown>)>> {
-    let db_metadata = inspect_file(path)?;
     let mut wal_os = path.as_os_str().to_os_string();
     wal_os.push("-wal");
     let wal_path = PathBuf::from(wal_os);
-    let wal_metadata = inspect_file(&wal_path)?;
-    if db_metadata.is_none() && wal_metadata.is_none() {
-        return Ok(None);
-    }
-    let db_metadata =
-        db_metadata.ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
-    let modified_ms = [&db_metadata]
-        .into_iter()
-        .chain(wal_metadata.as_ref())
-        .filter_map(|metadata| metadata.modified().ok())
-        .filter_map(|time| time.duration_since(UNIX_EPOCH).ok())
-        .max()
-        .and_then(|time| i64::try_from(time.as_millis()).ok())
-        .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
 
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let read = |immutable: bool,
@@ -406,29 +509,29 @@ pub(crate) fn fold_session_steps<T>(
         connection
             .query_row("PRAGMA mmap_size = 1073741824", [], |_| Ok(()))
             .ok();
-        let mut accumulator = init(modified_ms);
+        let mut accumulator = init();
         {
             let mut statement = connection.prepare(
-                "SELECT step_type, status, CASE WHEN length(metadata) <= 1048576 THEN metadata END FROM steps WHERE (step_type = 15 AND status IN (3, 5, 6, 7, 8)) OR step_type = 23 ORDER BY idx",
+                "SELECT step_type, status, CASE WHEN length(metadata) <= ?1 THEN metadata END FROM steps WHERE (step_type = 15 AND status IN (3, 5, 6, 7, 8)) OR step_type = 23 ORDER BY idx",
             )?;
-            let mut rows = statement.query([])?;
+            let mut rows = statement.query([STEP_METADATA_LIMIT as i64])?;
             while let Some(row) = rows.next()? {
                 let step_type = row.get::<_, i64>(0)?;
                 let status = row.get::<_, i64>(1)?;
-                let kind = match (step_type, status) {
-                    (15, 3) => StepKind::Done,
-                    (15, 8) => StepKind::Running,
-                    (15, _) => StepKind::Partial,
-                    (23, _) => StepKind::Checkpoint,
-                    _ => continue,
+                let Some(kind) = classify_step(step_type as u64, status as u64) else {
+                    continue;
                 };
                 let step = Step {
                     kind,
-                    metadata: row
-                        .get_ref(2)?
-                        .as_blob()
-                        .ok()
-                        .and_then(decode_step_metadata),
+                    metadata: row.get_ref(2)?.as_blob().ok().and_then(|bytes| {
+                        let mut metadata = StepMetadata::default();
+                        let mut fallback_usage = [0; 5];
+                        decode_step_metadata_into(bytes, &mut metadata, &mut fallback_usage)?;
+                        if metadata.usage == [0; 5] {
+                            metadata.usage = fallback_usage;
+                        }
+                        Some(metadata)
+                    }),
                 };
                 fold(&mut accumulator, step);
             }
