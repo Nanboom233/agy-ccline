@@ -1,4 +1,7 @@
-//! Protobuf session reads, AES-256-CTR decoding, and `.pb` step caching.
+//! Reader and step cache for Antigravity `.pb` trajectory files.
+//!
+//! Decrypts `.pb` files with the local `agy` key or falls back to plaintext decoding.
+//! Caches parsed step summaries under `<temp_dir>/agy-ccline/<user_hash>/pb/`.
 mod key;
 
 use crate::db;
@@ -11,12 +14,10 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-/// Decodes validated `.pb` session steps into `fold`.
+/// Decodes validated `.pb` session steps and passes each step to `fold`.
 ///
-/// A cache hit wins first. Otherwise the reader tries the encrypted stream with the
-/// local key and then falls back to plaintext. A file that disappears before opening
-/// yields `Ok(None)`. The latest context breakdown appears only when `read_breakdown`
-/// is true.
+/// Checks the parsed step cache first. On a miss, decrypts with the local `agy` key or falls back to plaintext.
+/// Returns `Ok(None)` if the file disappears before opening, and returns [`db::ContextBreakdown`] only when `read_breakdown` is true.
 pub(crate) fn fold_session_steps(
     path: &Path,
     metadata: &fs::Metadata,
@@ -75,7 +76,7 @@ fn decode_file(
         }
         Err(error) => return Err(error),
     };
-    // Encrypted payloads are nonce (12 bytes) || ciphertext || tag (16 bytes).
+    // Encrypted .pb layout is AES-256-GCM: 12-byte nonce || ciphertext || 16-byte tag (min 28 bytes).
     if file_len >= 28 {
         if let Some((mut key, mut can_retry)) = key::resolve_key(home, user_root, true)? {
             loop {
@@ -104,7 +105,7 @@ fn decode_file(
             }
         }
     }
-    // Plaintext remains readable when the key is missing, stale, or unreadable.
+    // Fall back to plaintext decoding when no key works.
     with_reader(&mut file, file_len, None, |read, len| {
         decode_trajectory(read, len)
     })
@@ -335,8 +336,13 @@ fn read_step(
                         "truncated step metadata span",
                     ));
                 }
-                if db::decode_step_metadata_into(&meta_buf[..], &mut decoded, &mut fallback_usage)
-                    .is_none()
+                if db::decode_step_metadata_into(
+                    &meta_buf[..],
+                    &mut decoded,
+                    &mut fallback_usage,
+                    matches!(kind, db::StepKind::ToolRunning),
+                )
+                .is_none()
                 {
                     valid = false;
                     break;
@@ -414,24 +420,32 @@ fn write_pb_cache(
     let Some(fingerprint) = file_fingerprint(metadata) else {
         return;
     };
+    // Step cache tuple layout: [4, created_ms, tool_name] for running tools,
+    // [0..=3, null] without metadata, or [0..=3, [created, viewable, finished], [5 usage counts]].
     let step_values: Vec<Value> = steps
         .iter()
-        .map(|step| {
+        .filter_map(|step| {
             let kind = match step.kind {
+                db::StepKind::ToolRunning => {
+                    let metadata = step.metadata.as_ref()?;
+                    let created_ms = metadata.timestamps_ms[0].filter(|&created| created > 0)?;
+                    let tool_name = metadata.tool_name.as_deref()?;
+                    return Some(json!([4, created_ms, tool_name]));
+                }
                 db::StepKind::Done => 0,
                 db::StepKind::Running => 1,
                 db::StepKind::Partial => 2,
                 db::StepKind::Checkpoint => 3,
             };
             let Some(metadata) = &step.metadata else {
-                return json!([kind, null]);
+                return Some(json!([kind, null]));
             };
             let timestamps: Vec<Value> = metadata
                 .timestamps_ms
                 .iter()
                 .map(|value| value.map_or(Value::Null, |value| json!(value)))
                 .collect();
-            json!([kind, timestamps, metadata.usage])
+            Some(json!([kind, timestamps, metadata.usage]))
         })
         .collect();
     let breakdown = match breakdown {
@@ -450,10 +464,26 @@ fn write_pb_cache(
 
 fn parse_step_json(value: &Value) -> Option<db::Step> {
     let array = value.as_array()?;
+    let kind_id = array.first()?.as_u64()?;
+    if kind_id == 4 {
+        if array.len() != 3 {
+            return None;
+        }
+        let created_ms = array[1].as_i64().filter(|&created| created > 0)?;
+        let tool_name = array[2].as_str().filter(|name| !name.is_empty())?;
+        return Some(db::Step {
+            kind: db::StepKind::ToolRunning,
+            metadata: Some(db::StepMetadata {
+                timestamps_ms: [Some(created_ms), None, None],
+                usage: [0; 5],
+                tool_name: Some(tool_name.to_owned()),
+            }),
+        });
+    }
     if array.len() != 2 && array.len() != 3 {
         return None;
     }
-    let kind = match array[0].as_u64()? {
+    let kind = match kind_id {
         0 => db::StepKind::Done,
         1 => db::StepKind::Running,
         2 => db::StepKind::Partial,
@@ -487,6 +517,7 @@ fn parse_step_json(value: &Value) -> Option<db::Step> {
         metadata: Some(db::StepMetadata {
             timestamps_ms,
             usage,
+            tool_name: None,
         }),
     })
 }
@@ -509,7 +540,7 @@ fn parse_breakdown_json(value: &Value) -> Option<Option<db::ContextBreakdown>> {
     let categories = json_u64_array::<7>(&array[2])?;
     Some(Some(db::ContextBreakdown {
         estimated_tokens_used: optional_u64(&array[0])?,
-        max_context_tokens: optional_u64(&array[1])?,
+        max_context_tokens: optional_u64(&array[1])?.filter(|&window| window > 0),
         categories,
     }))
 }
@@ -538,7 +569,7 @@ pub(super) fn file_fingerprint(metadata: &fs::Metadata) -> Option<[u64; 5]> {
     }
 }
 
-/// Checks cache version `1`, exact encoded `path` bytes, and `fingerprint`.
+/// Checks cache field `v` equals 1, the exact encoded `path` bytes, and the `fingerprint`.
 pub(super) fn validate_cache_header(value: &Value, path: &Path, fingerprint: [u64; 5]) -> bool {
     value.get("v").and_then(Value::as_u64) == Some(1)
         && value
@@ -548,7 +579,7 @@ pub(super) fn validate_cache_header(value: &Value, path: &Path, fingerprint: [u6
         && value.get("fp").and_then(json_u64_array::<5>) == Some(fingerprint)
 }
 
-/// Builds a JSON cache header with version `1`, the encoded path, and the fingerprint.
+/// Builds a JSON cache header with `v` set to 1, the encoded path, and the fingerprint.
 pub(super) fn cache_header(path: &Path, fingerprint: [u64; 5]) -> Map<String, Value> {
     let mut value = Map::new();
     value.insert("v".to_owned(), json!(1));
@@ -629,7 +660,7 @@ fn decrypt_ctr(
                 "aes-ctr stream position overflow",
             )
         })?;
-        // Counter block is nonce || (2 + block_index) as big-endian u32.
+        // AES-GCM reserves counter 1 (J_0) for tag masking and encrypts payload bytes from counter 2.
         let block_index = u32::try_from(position / 16).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -658,7 +689,7 @@ fn verify_empty_tag(file: &mut File, key: &[u8; 32]) -> io::Result<bool> {
     read_file_at(file, 0, &mut header)?;
     let cipher = Aes256Enc::new_from_slice(key)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid aes-256 key length"))?;
-    // An empty trajectory is nonce || AES(nonce || counter 1) tag.
+    // A 0-byte AES-GCM payload has zero GHASH, so its tag equals AES(key, nonce || 1) (J_0).
     let mut block = aes::Block::default();
     block[..12].copy_from_slice(&header[..12]);
     block[12..].copy_from_slice(&1u32.to_be_bytes());

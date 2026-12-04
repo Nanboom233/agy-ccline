@@ -8,12 +8,12 @@ use std::path::Path;
 pub(crate) const PB_TEST_KEY: &[u8; 32] = b"0123456789abcdef0123456789abcdef";
 /// Synthetic wrong 32-byte key for fixtures.
 pub(crate) const PB_WRONG_KEY: &[u8; 32] = b"fedcba9876543210fedcba9876543210";
-/// Synthetic `setUpTrajectorySaver` symbol name.
+/// Target Go setup symbol name embedded in synthetic executables.
 const TEST_SETUP_NAME: &[u8] =
     b"google3/third_party/jetski/language_server/language_server.setUpTrajectorySaver";
-/// Synthetic `WithEncryptionKey` closure symbol name.
+/// Target Go closure symbol name embedded in synthetic executables.
 const TEST_CLOSURE_NAME: &[u8] = b"google3/third_party/jetski/cortex/proto_saver/proto_saver.WithEncryptionKey[go.shape.*uint8].func1";
-/// Synthetic AMD64 q-register copy instruction bytes.
+/// AMD64 XMM14/XMM15 32-byte unaligned key-copy instruction sequence.
 const TEST_AMD64_COPY: [u8; 18] = [
     0x44, 0x0f, 0x10, 0x32, 0x44, 0x0f, 0x11, 0x30, 0x44, 0x0f, 0x10, 0x72, 0x10, 0x44, 0x0f, 0x11,
     0x70, 0x10,
@@ -76,7 +76,7 @@ fn encode_usage_values(
     usage
 }
 
-/// Encodes primary or nested fallback token usage.
+/// Encodes token usage directly or split into thinking and response fields.
 pub(crate) fn encode_usage(input: u64, cached: u64, output: u64, fallback: bool) -> Vec<u8> {
     if fallback {
         encode_usage_values(input, 0, cached, 30, output - 30)
@@ -110,6 +110,15 @@ pub(crate) fn encode_step(
         9,
         &encode_usage(input, cached, output, fallback),
     );
+    result
+}
+
+/// Encodes a running tool-step metadata payload with created timestamp (field `1`) and tool name (field `4 -> 2`).
+pub(crate) fn encode_tool_step(created: i64, name: &str) -> Vec<u8> {
+    let mut result = encode_timestamps(&[(1, created)]);
+    let mut tool = Vec::new();
+    proto_bytes(&mut tool, 2, name.as_bytes());
+    proto_bytes(&mut result, 4, &tool);
     result
 }
 
@@ -214,7 +223,7 @@ fn xor_aes_ctr(key: &[u8; 32], nonce: &[u8; 12], bytes: &mut [u8]) {
     }
 }
 
-/// Encrypts a plaintext trajectory with AES-256-CTR and an empty tag.
+/// Encrypts plaintext as 12-byte nonce || AES-256-CTR (counter 2+) || 16-byte zero tag.
 pub(crate) fn encrypt_pb(key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
     let nonce = [0x42; 12];
     let mut ciphertext = plaintext.to_vec();

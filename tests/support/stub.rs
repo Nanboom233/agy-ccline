@@ -1,4 +1,7 @@
-//! Test stub binary for target capture and mock `gh`/`glab` CLI responses.
+//! Test stub binary for target capture and mock `gh` or `glab` CLI responses.
+//!
+//! `tests/statusline.rs` compiles this file with `rustc` and runs it as the wrapped target
+//! or as a `gh` or `glab` binary when `STUB_CLI_RECORD_DIR` is set.
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};

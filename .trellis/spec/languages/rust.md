@@ -9,10 +9,10 @@ Group production code into modules by responsibility:
 
 - `src/main.rs`: CLI validation, stdin and stdout rendering, guarded child execution, git and hook wiring, and shared OS, file, JSON, and cache-directory helpers.
 - `src/git.rs`: synchronous `.git` and worktree parsing plus asynchronous GitHub and GitLab pull-request caching.
-- `src/db.rs`: read-only SQLite access, shared protobuf varint, header, and exact-read helpers, step metadata decoding, and `gen_metadata` context-breakdown scanning.
+- `src/db.rs`: read-only SQLite access, shared protobuf helpers, planner and running-tool step decoding, and `gen_metadata` context-breakdown scanning.
 - `src/pb/mod.rs`: AES-256-CTR partial-seek `.pb` session reading, strict protobuf validation, plaintext `.pb` fallback, and parsed `.pb` step caching.
 - `src/pb/key.rs`: runtime 32-byte key extraction from local Mach-O, PE, and ELF `agy` executables plus `agy-key.json` caching.
-- `src/metrics.rs`: dual-format `.db` and `.pb` session store selection, bridge synchronization, session token, speed, API duration, cache-miss, context-window, and model-cost calculations.
+- `src/metrics.rs`: session store selection, bridge sync, subagent role bounding, quota and thinking synthesis, autocompact context percentages, and session metric calculations.
 - `src/hook.rs`: zero-file virtual Claude transcript payload preparation and embedded Node.js read-only overlay preload.
 
 Keep sibling modules free of cyclic dependencies:
@@ -73,6 +73,30 @@ Treat permanent discovery failures as absent keys so plaintext `.pb` files remai
 Extract the 32-byte key from local Mach-O ARM64, PE32+ AMD64, or ELF64 AMD64 executables.
 Cache the key in `agy-key.json` with the executable path, byte size, and modification time.
 Never embed, commit, log, or print real key bytes in source, tests, errors, or reports.
+
+## Statusline Payload and Bridge Contracts
+
+Report Claude Code protocol version `"2.1.336"` in forwarded stdin payloads and virtual transcripts.
+Leave `cycle_mode` untouched as passthrough.
+Insert `"added_dirs": []` when `workspace` is a JSON object and `added_dirs` is absent.
+
+Keep `subagents[]`, completed entries, and all other fields intact while bounding oversized `subagents[].role` strings.
+Leave `role` values within `256` UTF-8 bytes untouched.
+Replace oversized `role` values with their first non-empty trimmed line, clamped safely to `<= 256` UTF-8 bytes.
+Remove `role` from an oversized entry when only whitespace remains.
+
+Write bridge `agents` from active subagents (`pending`, `running`, or `waiting`) with non-empty `name`, even before a session store exists.
+Write bridge `tools` from running non-planner, non-checkpoint steps (`status = 2`) that carry a non-empty tool name and positive start time.
+Deduplicate bridge writes across `v`, `session`, `context`, `turn`, `tools`, and `agents`.
+
+Skip quota buckets with `disabled: true` and require finite `remaining_fraction` values in `0.0..=1.0`.
+Treat an absent `remaining_fraction` as `0.0` (`100.0%` used) only when `remaining_amount` is absent and `reset_in_seconds > 0`.
+Insert `thinking: {"enabled": true}` when `thinking` is absent and `effort.level` or thinking output tokens exist, while preserving explicit values.
+Populate `prompt_cache.recache_tokens_if_cold` with latest turn `input + cached` tokens, or `null` immediately after a compaction checkpoint.
+
+Derive `total_input_tokens` from raw full-window input and keep `context_window_size` as full model capacity.
+Read `gen_metadata` whenever bridge output or session context needs it, including runs without `ccline`.
+When `max_context_tokens > 0` exists, measure `used_percentage`, `remaining_percentage`, and `bridge.context.window` against `max_context_tokens`.
 
 ## Comments and Documentation
 

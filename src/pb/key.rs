@@ -1,4 +1,7 @@
 //! Local `agy` executable key extraction and `agy-key.json` caching.
+//!
+//! Finds the local Go `agy` binary and extracts its 32-byte `.pb` AES key from `setUpTrajectorySaver`.
+//! Caches the key in `agy-key.json` keyed by binary path, byte size, and modification time.
 use super::{cache_header, file_fingerprint, read_cache_json, read_file_at, validate_cache_header};
 use crate::is_transient_io;
 use serde_json::{json, Value};
@@ -84,6 +87,7 @@ pub(super) fn resolve_key(
 }
 
 fn discover_executable(home: &Path) -> io::Result<Option<(PathBuf, fs::Metadata)>> {
+    // Check AGY_BIN, PATH, then the default install path. Propagate only transient I/O errors.
     if let Some(path) = crate::non_empty_env("AGY_BIN").map(PathBuf::from) {
         if let Some(metadata) = executable_metadata(&path)? {
             return Ok(Some((path, metadata)));
@@ -136,6 +140,7 @@ fn executable_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
 }
 
 fn extract_key(path: &Path) -> io::Result<[u8; 32]> {
+    // Resolve setUpTrajectorySaver and WithEncryptionKey.func1 in Go pclntab, then scan machine code for the 32-byte key copy.
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let container = match parse_macho(&mut file, file_len)? {
@@ -555,6 +560,7 @@ fn parse_elf(file: &mut File, file_len: u64) -> io::Result<Option<ContainerInfo>
         pcln.ok_or_else(|| fail("Go pclntab not found in ELF"))?;
     let text_addr = text.ok_or_else(|| fail("ELF .text section missing"))?;
     let mut text_base = text_addr;
+    // In PIE Go ELF binaries, .rela.dyn entries at .go.module+0 (pclntab) and +176 (text_base) give runtime VAs.
     if elf_type == 3 {
         if let Some((module_addr, module_size)) = module {
             if module_size < 184 {
@@ -819,6 +825,7 @@ fn find_functions(
 }
 
 fn decode_arm64_key(code: &[u8], base_va: u64, closure_va: u64) -> Option<u64> {
+    // Match ADRP+ADD (key_va), 32-byte SIMD LDP/STP copy, and ADRP+ADD (closure_va).
     if code.len() < 24 {
         return None;
     }
@@ -878,6 +885,7 @@ fn decode_arm64_key(code: &[u8], base_va: u64, closure_va: u64) -> Option<u64> {
 }
 
 fn decode_amd64_key(code: &[u8], base_va: u64, closure_va: u64) -> Option<u64> {
+    // Match LEA RDX,[RIP+key_disp], 18-byte XMM14/XMM15 MOVUPS copy, and LEA,[RIP+closure_disp].
     if code.len() < 32 {
         return None;
     }

@@ -1,4 +1,7 @@
-//! Enriches Claude Code statusline JSON and runs a target statusline command.
+//! Wrapper that enriches Antigravity statusline JSON before running a target statusline command.
+//!
+//! Reads statusline JSON from stdin and adds local session, Git, and PR metadata.
+//! Updates optional `ccline` bridge state, injects an in-memory transcript hook, and runs the target.
 mod db;
 mod git;
 mod hook;
@@ -32,7 +35,7 @@ pub(crate) fn fnv1a_with(bytes: &[u8], mut hash: u64) -> u64 {
     hash
 }
 
-/// Marks transient I/O errors (`WouldBlock`, `Interrupted`, or Windows sharing violations) that may succeed on a later run.
+/// Identifies transient I/O errors (`WouldBlock`, `Interrupted`, or Windows `os error 32` sharing violations).
 pub(crate) fn is_transient_io(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -291,6 +294,7 @@ pub(crate) fn terminate_process_tree(pid: u32) {
             .unwrap_or_else(|| PathBuf::from("taskkill"));
         let _ = Command::new(taskkill)
             .args(["/F", "/T", "/PID", &pid.to_string()])
+            // CREATE_NO_WINDOW prevents a flash console window when spawning taskkill.
             .creation_flags(0x08000000)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -370,6 +374,7 @@ fn run_target(
     };
     if status.success() {
         if let Some(capture) = capture {
+            // Bound stdout EOF wait so detached grandchildren that inherit stdout cannot stall exit.
             let (output, _) = capture.wait_eof_timeout(Duration::from_millis(50));
             let _ = io::stdout().write_all(&output);
         }
@@ -425,7 +430,7 @@ struct RunContext {
     model_display: Option<String>,
     /// Current working directory from stdin.
     cwd: Option<String>,
-    /// `workspace.current_dir`, else `cwd`: the directory inspected for Git metadata.
+    /// Directory inspected for Git metadata, preferring `workspace.current_dir` over `cwd`.
     start_dir: Option<PathBuf>,
     /// Terminal width from stdin when positive.
     terminal_width: Option<u64>,
@@ -512,6 +517,12 @@ fn backfill_workspace(object: &mut Map<String, Value>, run: &mut RunContext) {
             if let Some(Value::Object(workspace)) = object.get_mut("workspace") {
                 workspace.insert("current_dir".to_owned(), json!(dir));
             }
+        }
+    }
+    if let Some(workspace) = object.get_mut("workspace").and_then(Value::as_object_mut) {
+        if absent(workspace, "added_dirs") {
+            // Default added_dirs to [] on object workspaces because Claude Code and ccline expect an array.
+            workspace.insert("added_dirs".to_owned(), json!([]));
         }
     }
 }

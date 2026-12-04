@@ -1,4 +1,7 @@
-//! Read-only SQLite access and protobuf decoding for session steps and context breakdowns.
+//! Read-only SQLite access and shared protobuf decoders for Antigravity sessions.
+//!
+//! Reads `steps` and `gen_metadata` rows from `<session_id>.db` without modifying files.
+//! Exports low-level protobuf wire helpers reused by `src/pb/mod.rs` for `.pb` session files.
 use rusqlite::{Connection, DatabaseName, ErrorCode, OpenFlags, Result};
 use std::fs;
 use std::io;
@@ -7,12 +10,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Largest `gen_metadata` blob read inline (2 MiB).
+///
+/// Larger blobs stream through `blob_open` so huge rows do not load into RAM.
 const BREAKDOWN_INLINE_LIMIT: i64 = 2_097_152;
 /// Largest chat-start metadata payload accepted (1 MiB).
 const CHAT_START_LIMIT: usize = 1_048_576;
 /// Maximum serialized protobuf byte length allowed for one step's metadata payload (1 MiB).
 pub(crate) const STEP_METADATA_LIMIT: usize = 1_048_576;
-/// Maximum protobuf field headers scanned per blob.
+/// Maximum protobuf field headers scanned per blob to bound malformed-data loops.
 const BLOB_HEADER_LIMIT: usize = 16_384;
 
 /// Token usage and category split for one context window.
@@ -20,19 +25,21 @@ const BLOB_HEADER_LIMIT: usize = 16_384;
 pub(crate) struct ContextBreakdown {
     /// Estimated tokens in use.
     pub(crate) estimated_tokens_used: Option<u64>,
-    /// Context window size when known.
+    /// Antigravity auto-compact token limit from generator metadata, when positive.
     pub(crate) max_context_tokens: Option<u64>,
     /// `[system_prompt, system_tools, memory_files, mcp_tools, skills, custom_agents, messages]`.
     pub(crate) categories: [u64; 7],
 }
 
-/// Timestamps and token usage decoded from one step.
+/// Timestamps, token usage, and running tool facts decoded from one step.
 #[derive(Default)]
 pub(crate) struct StepMetadata {
     /// `[created_ms, viewable_ms, finished_ms]` in Unix milliseconds.
     pub(crate) timestamps_ms: [Option<i64>; 3],
     /// `[input, output, cached, thinking, response]` token counts.
     pub(crate) usage: [u64; 5],
+    /// Running tool name from step metadata field `4 -> 2`, populated only for [`StepKind::ToolRunning`].
+    pub(crate) tool_name: Option<String>,
 }
 
 /// Classifies SQLite and protobuf steps for metrics.
@@ -46,15 +53,21 @@ pub(crate) enum StepKind {
     Partial,
     /// Checkpoint step.
     Checkpoint,
+    /// Running tool call step.
+    ToolRunning,
 }
 
-/// Maps a step's numeric `step_type` and `status` values to a [`StepKind`].
+/// Maps numeric `step_type` and `status` wire enums to a [`StepKind`].
+///
+/// `step_type = 15` marks planner turns (`3` done, `8` running, `5..=7` partial).
+/// `step_type = 23` marks compaction checkpoints, and `status = 2` on any other type marks a running tool call.
 pub(crate) fn classify_step(step_type: u64, status: u64) -> Option<StepKind> {
     match (step_type, status) {
         (15, 3) => Some(StepKind::Done),
         (15, 8) => Some(StepKind::Running),
         (15, 5..=7) => Some(StepKind::Partial),
         (23, _) => Some(StepKind::Checkpoint),
+        (step_type, 2) if step_type != 15 && step_type != 23 => Some(StepKind::ToolRunning),
         _ => None,
     }
 }
@@ -67,6 +80,7 @@ pub(crate) struct Step {
     pub(crate) metadata: Option<StepMetadata>,
 }
 fn build_immutable_sqlite_uri(path: &Path) -> Option<String> {
+    // Strip Windows verbatim prefixes and percent-encode special bytes so SQLite accepts file:...?immutable=1 URIs.
     let absolute = std::path::absolute(path).ok()?;
     let raw = absolute.to_str()?;
     #[cfg(windows)]
@@ -166,15 +180,16 @@ fn decode_usage(mut bytes: &[u8], usage: &mut [u64; 5]) -> Option<()> {
     Some(())
 }
 
-/// Merges one step-metadata protobuf chunk (`blob`) into `metadata`.
+/// Merges one step-metadata protobuf span (`blob`) into `metadata`.
 ///
-/// Timestamps arrive at fields 1, 6, and 7, and primary usage arrives at field 9.
-/// Nested fallback usage (fields 28 -> 2) lands in `fallback_usage` so the caller
-/// can apply it when primary usage stays zero.
+/// Reads `[created, viewable, finished]` timestamps from fields `1`, `6`, and `7`, and primary token usage from field `9`.
+/// Writes retry usage from field `28 -> 2` into `fallback_usage` so callers apply it when primary usage is zero.
+/// Reads a running tool name from field `4 -> 2` only when `decode_tool_name` is true.
 pub(crate) fn decode_step_metadata_into(
     mut blob: &[u8],
     metadata: &mut StepMetadata,
     fallback_usage: &mut [u64; 5],
+    decode_tool_name: bool,
 ) -> Option<()> {
     while !blob.is_empty() {
         let (field_id, wire_type, _, bytes) = decode_proto_field(&mut blob)?;
@@ -192,6 +207,19 @@ pub(crate) fn decode_step_metadata_into(
             (9, 2) => {
                 decode_usage(bytes, &mut metadata.usage)?;
             }
+            (4, 2) if decode_tool_name => {
+                let mut tool = bytes;
+                while !tool.is_empty() {
+                    let (tool_id, tool_wire, _, name) = decode_proto_field(&mut tool)?;
+                    if (tool_id, tool_wire) == (2, 2) {
+                        if let Ok(name) = std::str::from_utf8(name) {
+                            if !name.is_empty() {
+                                metadata.tool_name = Some(name.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
             (28, 2) => {
                 let mut container = bytes;
                 while !container.is_empty() {
@@ -207,9 +235,10 @@ pub(crate) fn decode_step_metadata_into(
     Some(())
 }
 
-/// Decodes context-window usage from field 10 inside a chat-start metadata payload (field 9).
+/// Decodes context-window usage from field `10` inside a `ChatStartMetadata` message.
 ///
-/// Maps categories `0..=7` into [`ContextBreakdown::categories`].
+/// Reads `estimated_tokens_used` (field `1`), `max_context_tokens` (field `4`), and category entries (`3 -> 1 -> {2, 4}`).
+/// Collapses categories `0..=1` into slot `0` and maps `2..=7` into slots `1..=6`.
 fn decode_chat_start_metadata(mut blob: &[u8]) -> Option<ContextBreakdown> {
     let mut breakdown = ContextBreakdown::default();
     while !blob.is_empty() {
@@ -287,6 +316,7 @@ pub(crate) fn read_proto_header_at(
     if offset >= end {
         return Ok(None);
     }
+    // 24 bytes covers the longest protobuf key varint (10 B) plus length varint (10 B).
     let window = match usize::try_from((end - offset).min(24)) {
         Ok(window) => window,
         Err(_) => return Ok(None),
@@ -375,7 +405,7 @@ pub(crate) fn read_exact_at(
     Ok(Some(()))
 }
 
-/// Reads a [`ContextBreakdown`] from length-delimited fields `1 -> 9` within `[start, end)`.
+/// Reads a [`ContextBreakdown`] from field `1` (chat model) -> field `9` (`ChatStartMetadata`) within `[start, end)`.
 pub(crate) fn read_context_breakdown_at(
     read_at: &mut dyn FnMut(u64, &mut [u8]) -> io::Result<usize>,
     start: u64,
@@ -450,6 +480,7 @@ fn read_context_breakdown(connection: &Connection) -> Option<ContextBreakdown> {
             .ok()
             .flatten();
     }
+    // Drop active query borrows on the connection before opening a raw BLOB handle.
     drop(rows);
     drop(statement);
     let blob = connection
@@ -481,8 +512,8 @@ pub(crate) fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
 
 /// Streams [`Step`] rows in `idx` order and optionally reads [`ContextBreakdown`].
 ///
-/// Uses `?immutable=1` on the first open only when no `-wal` file exists.
-/// Retries immutably after a non-busy error only if an empty `-wal` still reads empty.
+/// Opens with `?immutable=1` only when no `-wal` file exists so read-only runs skip `-shm` creation.
+/// Retries immutably after a non-busy error only if an empty `-wal` still reads zero bytes.
 pub(crate) fn fold_session_steps<T>(
     path: &Path,
     wal_metadata: Option<fs::Metadata>,
@@ -512,7 +543,7 @@ pub(crate) fn fold_session_steps<T>(
         let mut accumulator = init();
         {
             let mut statement = connection.prepare(
-                "SELECT step_type, status, CASE WHEN length(metadata) <= ?1 THEN metadata END FROM steps WHERE (step_type = 15 AND status IN (3, 5, 6, 7, 8)) OR step_type = 23 ORDER BY idx",
+                "SELECT step_type, status, CASE WHEN length(metadata) <= ?1 THEN metadata END FROM steps WHERE (step_type = 15 AND status IN (3, 5, 6, 7, 8)) OR step_type = 23 OR (step_type NOT IN (15, 23) AND status = 2) ORDER BY idx",
             )?;
             let mut rows = statement.query([STEP_METADATA_LIMIT as i64])?;
             while let Some(row) = rows.next()? {
@@ -526,7 +557,12 @@ pub(crate) fn fold_session_steps<T>(
                     metadata: row.get_ref(2)?.as_blob().ok().and_then(|bytes| {
                         let mut metadata = StepMetadata::default();
                         let mut fallback_usage = [0; 5];
-                        decode_step_metadata_into(bytes, &mut metadata, &mut fallback_usage)?;
+                        decode_step_metadata_into(
+                            bytes,
+                            &mut metadata,
+                            &mut fallback_usage,
+                            matches!(kind, StepKind::ToolRunning),
+                        )?;
                         if metadata.usage == [0; 5] {
                             metadata.usage = fallback_usage;
                         }

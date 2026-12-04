@@ -1,4 +1,7 @@
 //! Direct `.git` workspace parsing and non-blocking cached PR/MR lookups.
+//!
+//! Reads branch, worktree, and `origin` metadata without spawning `git`.
+//! Serves cached GitHub or GitLab PR state and refreshes stale entries via a detached `AGY_CCLINE_PR_WORKER=1` process.
 use crate::{fnv1a_with, user_cache_dir, FNV_OFFSET};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -89,13 +92,9 @@ struct CoreConfig {
 }
 
 fn scan_core_config(content: &str) -> CoreConfig {
-    /// Config section currently being parsed.
     enum Section {
-        /// Any other section.
         Other,
-        /// `[core]` section.
         Core,
-        /// `[remote "origin"]` section.
         Origin,
     }
     let mut bare = false;
@@ -291,6 +290,7 @@ fn find_layout(start: &Path) -> Option<GitLayout> {
                 .and_then(|raw| fs::canonicalize(gitdir.join(raw)).ok())
                 .unwrap_or_else(|| gitdir.clone());
             let id = gitdir.file_name()?.to_str()?.to_owned();
+            // Verify the worktrees parent and gitdir backlink so submodules are not misread as linked worktrees.
             let parent_is_worktrees = gitdir
                 .parent()
                 .and_then(Path::file_name)
@@ -410,12 +410,10 @@ fn read_branch_state(gitdir: &Path, commondir: &Path, branch: &str) -> Option<u6
     Some(token)
 }
 
-#[derive(Clone, Copy)]
 /// Hosting provider for a repository.
+#[derive(Clone, Copy)]
 enum Provider {
-    /// GitHub.
     GitHub,
-    /// GitLab.
     GitLab,
 }
 
@@ -893,6 +891,7 @@ pub(crate) fn run_pr_worker() {
     let Some(post_meta) = read_workspace_metadata(&checkout_root) else {
         return;
     };
+    // Discard results if branch or git state changed while the CLI ran.
     if post_meta.branch.as_deref() != Some(branch)
         || post_meta.repo.as_ref() != pre_meta.repo.as_ref()
     {

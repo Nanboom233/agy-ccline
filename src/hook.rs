@@ -1,4 +1,7 @@
-//! Zero-file virtual Claude transcript hook preparation.
+//! In-memory virtual Claude transcript hook for wrapped Node.js targets.
+//!
+//! Packs synthetic `.jsonl` transcript records into `AGY_CLAUDE_HOOK_PAYLOAD`.
+//! Injects a read-only `node:fs` overlay through `NODE_OPTIONS` so nothing touches disk.
 use serde_json::json;
 use std::collections::HashSet;
 use std::fs;
@@ -167,7 +170,6 @@ fn config_roots(home: Option<&Path>) -> Option<(PathBuf, Vec<PathBuf>)> {
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
-    /// Base64 digit table for the preload payload.
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -240,13 +242,13 @@ pub(crate) fn prepare(input: HookInput<'_>) -> Option<HookPlan> {
         .map(|root| root.to_string_lossy().into_owned())
         .collect();
     let model = input.model.filter(|model| !model.is_empty());
-    // Expected Claude Code transcript schema version: 2.1.295.
+    // Expected Claude Code transcript schema version: 2.1.336.
     let assistant_line = |index: u8, timestamp_ms: i64, usage: [u64; 4], cost_usd: Option<f64>| {
         let mut line = json!({
             "type": "assistant",
             "timestamp": timestamp_ms,
             "sessionId": session_id,
-            "version": "2.1.295",
+            "version": "2.1.336",
             "isSidechain": false,
             "isApiErrorMessage": false,
             "requestId": format!("agy-req-{index}"),
@@ -319,7 +321,10 @@ pub(crate) fn prepare(input: HookInput<'_>) -> Option<HookPlan> {
     })
 }
 
-/// Embedded Node.js preload implementing the read-only virtual transcript overlay.
+/// Embedded Node.js preload that provides the read-only virtual transcript overlay.
+///
+/// Guards against double installation with `Symbol.for('agy.claude.hook.v1')`, clones real `fs.Stats`
+/// fields from `process.execPath`, and calls `syncBuiltinESMExports()` so ESM `fs` imports see patches.
 const PRELOAD_JS: &str = r##"import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import nodePath from 'node:path';

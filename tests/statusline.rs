@@ -1006,7 +1006,7 @@ fn unified_transforms_apply_without_database() {
     input["exceeds_200k_tokens"] = json!(true);
     input["custom_future_field"] = json!({"nested": [1, 2, 3]});
     let captured = fixture.render_json(&input);
-    assert_eq!(captured["version"], "2.1.295");
+    assert_eq!(captured["version"], "2.1.336");
     assert_eq!(captured["effort"]["level"], "high");
     assert_eq!(captured["session_name"], "Fixture session");
     assert!(captured.get("subagents").is_some());
@@ -1114,6 +1114,53 @@ fn invalid_quota_windows_are_rejected_and_third_party_fallback_applies() {
     assert_eq!(
         captured["rate_limits"]["seven_day"]["used_percentage"],
         50.0
+    );
+
+    let mut disabled = fixture.input("Claude Fixture");
+    disabled["quota"]["3p-5h"]["disabled"] = json!(true);
+    let captured = fixture.render_json(&disabled);
+    assert_eq!(
+        captured["rate_limits"]["five_hour"]["used_percentage"],
+        25.0
+    );
+
+    let mut null_fraction = fixture.input("Claude Fixture");
+    null_fraction["quota"]["3p-5h"]["remaining_fraction"] = Value::Null;
+    let captured = fixture.render_json(&null_fraction);
+    assert_eq!(
+        captured["rate_limits"]["five_hour"]["used_percentage"],
+        25.0
+    );
+
+    let mut amount_only = fixture.input("Claude Fixture");
+    amount_only["quota"]["3p-5h"]
+        .as_object_mut()
+        .unwrap()
+        .remove("remaining_fraction");
+    amount_only["quota"]["3p-5h"]["remaining_amount"] = json!(10);
+    let captured = fixture.render_json(&amount_only);
+    assert_eq!(
+        captured["rate_limits"]["five_hour"]["used_percentage"],
+        25.0
+    );
+
+    let mut omitted = fixture.input("Claude Fixture");
+    omitted["quota"]["3p-5h"]
+        .as_object_mut()
+        .unwrap()
+        .remove("remaining_fraction");
+    let captured = fixture.render_json(&omitted);
+    assert_eq!(
+        captured["rate_limits"]["five_hour"]["used_percentage"],
+        100.0
+    );
+
+    let mut non_object = fixture.input("Claude Fixture");
+    non_object["quota"]["3p-5h"] = json!(0.5);
+    let captured = fixture.render_json(&non_object);
+    assert_eq!(
+        captured["rate_limits"]["five_hour"]["used_percentage"],
+        25.0
     );
 }
 
@@ -1389,6 +1436,7 @@ fn planner_rows_synthesize_prompt_cache_and_api_duration() {
     assert_eq!(cache["expected_rebuilds"], 0);
     assert!((cache["hit_ratio"].as_f64().unwrap() - 0.9).abs() < 1e-6);
     assert!(cache["last_miss_at"].is_null());
+    assert_eq!(cache["recache_tokens_if_cold"], 1000);
     assert_eq!(captured["cost"]["total_api_duration_ms"], 3250);
 }
 
@@ -1405,7 +1453,18 @@ fn checkpoint_counts_one_rebuild_and_api_duration_survives_token_filter() {
     let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
     assert_eq!(captured["prompt_cache"]["expected_rebuilds"], 1);
     assert_eq!(captured["prompt_cache"]["requests"], 2);
+    assert_eq!(captured["prompt_cache"]["recache_tokens_if_cold"], 1000);
     assert_eq!(captured["cost"]["total_api_duration_ms"], 3250 * 3);
+
+    let fixture = Fixture::new();
+    let conn = fixture.database(true);
+    add_step(&conn, 1, fixture.now_ms - 1000, 100, 900, 100, false);
+    conn.execute("INSERT INTO steps VALUES (2, 23, 0, NULL)", [])
+        .unwrap();
+    drop(conn);
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert_eq!(captured["prompt_cache"]["requests"], 1);
+    assert!(captured["prompt_cache"]["recache_tokens_if_cold"].is_null());
 }
 
 #[test]
@@ -1712,7 +1771,7 @@ fn empty_home_skips_bridge_but_still_spawns_child() {
     let output = run_command(command, &input);
     assert!(output.status.success());
     let captured = read_json(fixture.capture_path());
-    assert_eq!(captured["version"], "2.1.295");
+    assert_eq!(captured["version"], "2.1.336");
     assert!(!fixture.ccline.join("bridge").exists());
 }
 
@@ -2628,6 +2687,20 @@ fn ccline_directory_gate_skips_bridge_creation_but_keeps_session_metrics() {
     assert_eq!(captured["prompt_cache"]["requests"], 1);
     assert_eq!(captured["cost"]["total_api_duration_ms"], 3250);
     assert_eq!(captured["output_style"]["name"], "300 used");
+    assert_eq!(captured["context_window"]["used_percentage"], json!(25.6));
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(74.4)
+    );
+
+    let mut clamped = fixture.input("Gemini Fixture");
+    clamped["context_window"]["used_percentage"] = json!(110.0);
+    let captured = fixture.render_json(&clamped);
+    assert_eq!(captured["context_window"]["used_percentage"], json!(100.0));
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(0.0)
+    );
 }
 
 #[test]
@@ -2684,12 +2757,22 @@ fn gen_metadata_breakdown_decodes_inline_and_large_blobs() {
             add_gen_metadata(&conn, 2, &latest);
             drop(conn);
 
-            fixture.render_json(&fixture.input("Gemini Fixture"));
+            let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+            assert_eq!(
+                captured["context_window"]["used_percentage"],
+                json!(25.6),
+                "wal={wal} pad={padding_len}"
+            );
+            assert_eq!(
+                captured["context_window"]["remaining_percentage"],
+                json!(74.4),
+                "wal={wal} pad={padding_len}"
+            );
             let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
             let context = &bridge["context"];
             assert_eq!(context["auto"], true, "wal={wal} pad={padding_len}");
             assert_eq!(context["threshold"], 512_000, "wal={wal} pad={padding_len}");
-            assert_eq!(context["window"], 524_288, "wal={wal} pad={padding_len}");
+            assert_eq!(context["window"], 512_000, "wal={wal} pad={padding_len}");
             assert_eq!(context["used"], 150_000, "wal={wal} pad={padding_len}");
             assert_eq!(
                 context["categories"],
@@ -2701,7 +2784,7 @@ fn gen_metadata_breakdown_decodes_inline_and_large_blobs() {
                     {"name": "Skills", "kind": "used", "tokens": 3_000},
                     {"name": "Custom agents", "kind": "used", "tokens": 5_000},
                     {"name": "Messages", "kind": "used", "tokens": 110_000},
-                    {"name": "Free space", "kind": "free", "tokens": 374_288}
+                    {"name": "Free space", "kind": "free", "tokens": 362_000}
                 ]),
                 "wal={wal} pad={padding_len}"
             );
@@ -2774,7 +2857,6 @@ fn current_usage_backfills_from_latest_done_step_and_preserves_untouched_fields(
     let mut input = fixture.input("Gemini Fixture");
     input["context_window"]["total_output_tokens"] = json!(2_000);
     input["cost"]["total_duration_ms"] = json!(777);
-    input["thinking"] = json!({"enabled": true});
     let captured = fixture.render_json(&input);
     assert_eq!(
         captured["context_window"]["current_usage"],
@@ -2795,6 +2877,20 @@ fn current_usage_backfills_from_latest_done_step_and_preserves_untouched_fields(
         json!(2_000)
     );
     assert_eq!(captured["cost"]["total_duration_ms"], json!(777));
+    assert_eq!(captured["thinking"], json!({"enabled": true}));
+
+    let mut explicit = fixture.input("Gemini Fixture");
+    explicit["thinking"] = json!({"enabled": false});
+    let captured = fixture.render_json(&explicit);
+    assert_eq!(captured["thinking"], json!({"enabled": false}));
+
+    let fixture = Fixture::new();
+    let conn = fixture.database(false);
+    add_step(&conn, 1, fixture.now_ms - 1000, 100, 900, 100, true);
+    drop(conn);
+    let mut thinking_only = fixture.input("Gemini Fixture");
+    thinking_only["model"]["effort"] = Value::Null;
+    let captured = fixture.render_json(&thinking_only);
     assert_eq!(captured["thinking"], json!({"enabled": true}));
 }
 
@@ -2894,7 +2990,7 @@ fn cwd_workspace_reciprocal_backfill_preserves_non_object_workspace() {
     let captured = fixture.render_json(&missing_workspace);
     assert_eq!(
         captured["workspace"],
-        json!({"current_dir": fixture.home.to_string_lossy()})
+        json!({"current_dir": fixture.home.to_string_lossy(), "added_dirs": []})
     );
 
     let mut null_workspace = fixture.input("Gemini Fixture");
@@ -2902,7 +2998,7 @@ fn cwd_workspace_reciprocal_backfill_preserves_non_object_workspace() {
     let captured = fixture.render_json(&null_workspace);
     assert_eq!(
         captured["workspace"],
-        json!({"current_dir": fixture.home.to_string_lossy()})
+        json!({"current_dir": fixture.home.to_string_lossy(), "added_dirs": []})
     );
 
     let mut project_only = fixture.input("Gemini Fixture");
@@ -2910,6 +3006,12 @@ fn cwd_workspace_reciprocal_backfill_preserves_non_object_workspace() {
     let captured = fixture.render_json(&project_only);
     assert_eq!(captured["workspace"]["current_dir"], home);
     assert_eq!(captured["workspace"]["project_dir"], home);
+    assert_eq!(captured["workspace"]["added_dirs"], json!([]));
+
+    let mut added_dirs = fixture.input("Gemini Fixture");
+    added_dirs["workspace"]["added_dirs"] = json!(["/tmp/extra"]);
+    let captured = fixture.render_json(&added_dirs);
+    assert_eq!(captured["workspace"]["added_dirs"], json!(["/tmp/extra"]));
 
     let mut non_object = fixture.input("Gemini Fixture");
     non_object["workspace"] = json!("not-an-object");
@@ -4272,6 +4374,7 @@ fn pb_and_sqlite_metrics_parity() {
     let mut partial = encode_timestamps(&[(1, now - 3_000)]);
     partial.extend_from_slice(&encode_retry_usage(500, 0, 0));
     let done_last = encode_step(now - 1_000, 100, 0, 900, false);
+    let tool_metadata = encode_tool_step(now - 500, "run_shell");
     let nested = {
         let mut metadata = Vec::new();
         proto_bytes(&mut metadata, 9, &encode_usage(50_000_000, 0, 0, false));
@@ -4286,6 +4389,7 @@ fn pb_and_sqlite_metrics_parity() {
         encode_pb_step(15, 5, &[&partial], &[]),
         encode_pb_step(23, 0, &[], &[]),
         encode_pb_step(15, 3, &[&done_last], &[(6, nested.as_slice())]),
+        encode_pb_step(132, 2, &[&tool_metadata], &[]),
     ];
     let step_refs: Vec<&[u8]> = steps.iter().map(Vec::as_slice).collect();
     let first_generator = encode_gen_metadata(999_999, 512_000, &[(Some(7), 999_999)], 0);
@@ -4306,6 +4410,7 @@ fn pb_and_sqlite_metrics_parity() {
     conn.execute("INSERT INTO steps VALUES (6, 23, 0, NULL)", [])
         .unwrap();
     insert_step(&conn, 7, 15, 3, &done_last);
+    insert_step(&conn, 8, 132, 2, &tool_metadata);
     add_gen_metadata(&conn, 1, &last_generator);
     drop(conn);
     let db_captured = db_fixture.render_json(&db_fixture.input("Gemini Fixture"));
@@ -4321,6 +4426,17 @@ fn pb_and_sqlite_metrics_parity() {
     let db_bridge = read_json(db_fixture.ccline.join("bridge/fixture-session.json"));
     assert_eq!(pb_bridge["context"], db_bridge["context"]);
     assert_eq!(pb_bridge["turn"], db_bridge["turn"]);
+    assert_eq!(pb_bridge["tools"], db_bridge["tools"]);
+    assert_eq!(
+        pb_bridge["tools"],
+        json!([{"name": "run_shell", "since": now - 500}])
+    );
+
+    remove_key_caches(&pb_fixture.home);
+    fs::remove_file(&pb_binary).unwrap();
+    render_pb_with_binary(&pb_fixture, &pb_binary, &pb_fixture.input("Gemini Fixture"));
+    let cached_bridge = read_json(pb_fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(cached_bridge["tools"], pb_bridge["tools"]);
 }
 
 #[test]
@@ -4393,21 +4509,74 @@ fn pb_plaintext_fallback_survives_unreadable_agy_bin() {
     assert_simple_pb_metrics(&captured);
 }
 
+#[test]
+fn subagent_roles_truncate_and_bridge_agents_track_active_entries() {
+    let fixture = Fixture::new();
+    let short_role = "x".repeat(256);
+    let oversized = format!("first line\n{}", "y".repeat(300));
+    let whitespace = format!(" \n\t \r\n {}", " ".repeat(600_000));
+    let cjk_line = "中".repeat(200_000);
+    let huge = format!("{cjk_line}\n{}", "尾".repeat(200_000));
+    let mut input = fixture.input("Gemini Fixture");
+    input["cycle_mode"] = json!("deep");
+    input["subagents"] = json!([
+        {"name": "scout", "status": "running", "role": short_role, "model": "m1"},
+        {"name": "done-agent", "status": "completed", "role": oversized, "model": "m2"},
+        {"name": "blank", "status": "running", "role": whitespace},
+        {"name": "writer", "status": "waiting", "role": huge},
+        {"name": "", "status": "running", "role": "no name"},
+    ]);
+    assert!(serde_json::to_vec(&input["subagents"]).unwrap().len() > 1_100_000);
+    let captured = fixture.render_json(&input);
+    assert_eq!(captured["cycle_mode"], "deep");
+    let subagents = captured["subagents"].as_array().unwrap();
+    assert_eq!(subagents.len(), 5);
+    assert_eq!(subagents[0]["role"], json!(short_role));
+    assert_eq!(subagents[0]["model"], "m1");
+    assert_eq!(subagents[1]["name"], "done-agent");
+    assert_eq!(subagents[1]["status"], "completed");
+    assert_eq!(subagents[1]["model"], "m2");
+    assert_eq!(subagents[1]["role"], "first line");
+    assert!(subagents[2].get("role").is_none());
+    assert_eq!(subagents[3]["role"], json!("中".repeat(85)));
+    assert_eq!(subagents[4]["role"], "no name");
+    assert!(serde_json::to_vec(&subagents).unwrap().len() < 10_240);
+
+    let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(
+        bridge["agents"],
+        json!([
+            {"id": "agy-subagent-0", "type": "scout", "status": "running", "description": short_role},
+            {"id": "agy-subagent-2", "type": "blank", "status": "running"},
+            {"id": "agy-subagent-3", "type": "writer", "status": "waiting", "description": "中".repeat(85)},
+        ])
+    );
+    let updated_at = bridge["updated_at"].clone();
+    std::thread::sleep(Duration::from_millis(5));
+    fixture.render_json(&input);
+    let again = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(again["updated_at"], updated_at);
+
+    let fixture = Fixture::new();
+    let mut input = fixture.input("Gemini Fixture");
+    input.as_object_mut().unwrap().remove("context_window");
+    input["subagents"] = json!([{"name": "scout", "status": "running"}]);
+    let captured = fixture.render_json(&input);
+    assert!(captured.get("context_window").is_none());
+    let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(
+        bridge["agents"],
+        json!([{"id": "agy-subagent-0", "type": "scout", "status": "running"}])
+    );
+    assert!(bridge.get("context").is_none());
+    assert!(bridge.get("tools").is_none());
+    assert!(bridge.get("turn").is_none());
+}
+
 mod ccline_integration {
     use super::*;
 
-    fn ccline_available() -> Option<PathBuf> {
-        let binary = std::env::var_os("CCLINE_TEST_BIN").map(PathBuf::from)?;
-        binary.is_file().then_some(binary)
-    }
-
-    fn render_with_ccline(fixture: &Fixture, input: &Value) -> String {
-        let ccline = ccline_available().expect("CCLINE_TEST_BIN");
-        let executable = format!("ccline{}", std::env::consts::EXE_SUFFIX);
-        fs::copy(ccline, fixture.ccline.join(&executable)).unwrap();
-        fs::write(
-            fixture.ccline.join("config.toml"),
-            r#"preset = "cometix"
+    const CCLINE_CONFIG: &str = r#"preset = "cometix"
 separator = " | "
 
 [[line]]
@@ -4429,10 +4598,23 @@ left = [
   "quota.5h",
   "quota.7d",
 ]
-"#,
-        )
-        .unwrap();
-        let target = fixture.ccline.join(&executable);
+"#;
+
+    fn ccline_available() -> Option<PathBuf> {
+        let binary = std::env::var_os("CCLINE_TEST_BIN").map(PathBuf::from)?;
+        binary.is_file().then_some(binary)
+    }
+
+    fn install_ccline(fixture: &Fixture) -> PathBuf {
+        let ccline = ccline_available().expect("CCLINE_TEST_BIN");
+        let executable = format!("ccline{}", std::env::consts::EXE_SUFFIX);
+        fs::copy(ccline, fixture.ccline.join(&executable)).unwrap();
+        fs::write(fixture.ccline.join("config.toml"), CCLINE_CONFIG).unwrap();
+        fixture.ccline.join(&executable)
+    }
+
+    fn render_with_ccline(fixture: &Fixture, input: &Value) -> String {
+        let target = install_ccline(fixture);
         let mut command = fixture.base_command();
         command
             .arg("--")
@@ -4532,6 +4714,47 @@ left = [
         let seconds = seconds.parse::<u64>().unwrap();
         let remaining = minutes.parse::<u64>().unwrap() * 60 + seconds;
         assert!(seconds < 60 && (230..=240).contains(&remaining), "{text}");
+    }
+
+    #[test]
+    fn ccline_state_keeps_all_truncated_subagents() {
+        if ccline_available().is_none() {
+            eprintln!("skipping: CCLINE_TEST_BIN not set");
+            return;
+        }
+        let fixture = Fixture::new();
+        let target = install_ccline(&fixture);
+        let role = format!("{}\n{}", "提示".repeat(3_500), "补充".repeat(3_500));
+        let mut subagents = Vec::new();
+        for index in 0..27 {
+            let status = if index < 2 { "running" } else { "completed" };
+            subagents.push(json!({
+                "name": format!("agent-{index}"),
+                "status": status,
+                "role": role,
+            }));
+        }
+        let mut input = fixture.input("Gemini Fixture");
+        input["session_id"] = json!("b5723d87-large-subagents");
+        input["subagents"] = Value::Array(subagents);
+        assert!(serde_json::to_vec(&input["subagents"]).unwrap().len() > 1_100_000);
+        let mut command = fixture.base_command();
+        command
+            .arg("--")
+            .arg(&target)
+            .env("CCLINE_HOME", &fixture.ccline);
+        let output = run_command(command, &input);
+        assert!(output.status.success());
+        assert!(!output.stdout.is_empty());
+        let state = read_json(
+            fixture
+                .ccline
+                .join("state/sessions/b5723d87-large-subagents.json"),
+        );
+        assert_eq!(
+            state["last_input"]["subagents"].as_array().unwrap().len(),
+            27
+        );
     }
 
     #[test]
