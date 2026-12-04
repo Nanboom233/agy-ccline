@@ -1,0 +1,15 @@
+{"file": ".trellis/spec/languages/rust.md", "reason": "Rust module responsibilities, zero-unsafe rule, dependency cap, SQLite and runtime rules, rustdoc rules, and verification commands"}
+{"file": ".trellis/spec/build/dependencies.md", "reason": "Project dependency declaration and Cargo.lock update rules for adding aes"}
+{"file": ".trellis/spec/build/runtime-artifacts.md", "reason": "Fixed runtime cache directory ownership and atomic artifact safety rules"}
+{"file": ".trellis/spec/engineering/architecture.md", "reason": "Single-owner responsibility boundaries and anti-redundancy rules"}
+{"file": ".trellis/spec/engineering/data-contracts.md", "reason": "Boundary validation and preserving missing, unknown, corrupt, unsupported, and failed states"}
+{"file": ".trellis/spec/engineering/errors-and-logging.md", "reason": "Observed failure preservation, single-owner retry contract, and safe diagnostics"}
+{"file": ".trellis/spec/engineering/testing.md", "reason": "Isolated observable contract testing and live-test approval rules"}
+{"file": ".trellis/spec/guides/planning.md", "reason": "Keep plans executable and avoid unrequested scope or test obligations"}
+{"file": ".trellis/spec/guides/agent-coordination.md", "reason": "Subagent role boundaries, Git commit ban, and shared environment rules"}
+{"file": ".trellis/spec/guides/writing.md", "reason": "Simplified Technical English rules for comments and documentation"}
+{"file": ".trellis/spec/guides/tool-use.md", "reason": "File editing, Trash cleanup, and adjacent-warning boundary rules"}
+{"file": ".trellis/tasks/12-04-adapt-agy-pb-writes/research/agy-storage-and-pb-analysis.md", "reason": "Static binary analysis of agy 1.5.20 vs 1.5.23 storage selection, AES-256-GCM DiskSaver, protobuf wire paths, and host inventory"}
+{"file": ".trellis/tasks/12-04-adapt-agy-pb-writes/research/local-key-extraction-and-aes-gcm.md", "reason": "Local agy binary key-extraction prototype, pclntab lookup, position-cache timings, payload size estimates, and aes-gcm trade-offs"}
+{"file": ".trellis/tasks/12-04-adapt-agy-pb-writes/research/cross-platform-binary-verification.md", "reason": "Real binary verification for macOS Mach-O ARM64, Windows PE AMD64, and Linux ELF AMD64 (including .lrodata pclntab and .go.module/.rela.dyn text base)"}
+{"file": ".trellis/tasks/12-04-adapt-agy-pb-writes/research/pre-impl-pb-perf-benchmark.md", "reason": "Pre-implementation Rust --release benchmark confirming Aes256Enc size delta, partial-seek I/O and latency gains, and 1 KiB buffer optimization"}

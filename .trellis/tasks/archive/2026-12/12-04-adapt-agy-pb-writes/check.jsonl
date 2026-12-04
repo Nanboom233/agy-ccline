@@ -1,0 +1,15 @@
+{"file": ".trellis/spec/languages/rust.md", "reason": "Rust lint, clippy, rustdoc, cross-target, and module-boundary checks"}
+{"file": ".trellis/spec/build/dependencies.md", "reason": "Verify approved aes dependency manifest and lockfile consistency"}
+{"file": ".trellis/spec/build/runtime-artifacts.md", "reason": "Verify runtime cache directory ownership and atomic writes"}
+{"file": ".trellis/spec/engineering/architecture.md", "reason": "Structural redundancy and responsibility-boundary audit"}
+{"file": ".trellis/spec/engineering/data-contracts.md", "reason": "Boundary validation and failure-state preservation check"}
+{"file": ".trellis/spec/engineering/errors-and-logging.md", "reason": "Error propagation, retry ownership, and safe diagnostic checks"}
+{"file": ".trellis/spec/engineering/testing.md", "reason": "Observable contract, test isolation, and live-test approval verification"}
+{"file": ".trellis/spec/guides/planning.md", "reason": "Verify executable scope adherence and zero unrequested obligations"}
+{"file": ".trellis/spec/guides/agent-coordination.md", "reason": "Verify subagent role boundaries and Git commit ban"}
+{"file": ".trellis/spec/guides/writing.md", "reason": "Simplified Technical English check on docs and comments"}
+{"file": ".trellis/spec/guides/tool-use.md", "reason": "Verify Trash cleanup and adjacent-warning boundary compliance"}
+{"file": ".trellis/tasks/12-04-adapt-agy-pb-writes/research/agy-storage-and-pb-analysis.md", "reason": "Verify .pb wire paths, encryption contract, precedence, and status-8 behavior against static agy evidence"}
+{"file": ".trellis/tasks/12-04-adapt-agy-pb-writes/research/local-key-extraction-and-aes-gcm.md", "reason": "Verify key-extraction bounds, position-cache security, aes-gcm dependency policy, and large-file latency limits"}
+{"file": ".trellis/tasks/12-04-adapt-agy-pb-writes/research/cross-platform-binary-verification.md", "reason": "Verify Mach-O, PE, and ELF container bounds, ELF moduledata text relocation, and ARM64/AMD64 copy-pattern checks"}
+{"file": ".trellis/tasks/12-04-adapt-agy-pb-writes/research/pre-impl-pb-perf-benchmark.md", "reason": "Baseline pre-implementation Rust --release performance, RSS, and binary size targets for post-implementation verification"}
