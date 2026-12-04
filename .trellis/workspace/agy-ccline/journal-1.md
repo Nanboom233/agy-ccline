@@ -162,3 +162,25 @@ Add zero-file Node virtual transcript hook, statusline parity and official model
 ### Status
 
 [OK] **Completed**
+
+
+## Session 7: Adapt agy-ccline to agy .pb session writes
+<!-- trellis-session: v=2 fp=5f076aab4bf7d0b5 -->
+
+**Date**: 2026-12-05
+**Task**: Adapt agy-ccline to agy .pb session writes
+**Branch**: `main`
+
+### Summary
+
+Add encrypted and plaintext agy .pb session decoding, local Mach-O/PE/ELF key extraction, dual-format .db/.pb selection, unified temp caches with pb step caching, synthetic and live macOS/Windows verification, and refreshed Rust specs.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `f03e5d8` | feat(statusline): support encrypted agy .pb sessions and step caching |
+
+### Status
+
+[OK] **Completed**
