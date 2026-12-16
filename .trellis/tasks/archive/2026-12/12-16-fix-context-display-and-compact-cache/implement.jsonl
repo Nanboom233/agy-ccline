@@ -1,0 +1,12 @@
+{"file": ".trellis/spec/languages/rust.md", "reason": "Rust crate, module, SQLite, pb, bridge, doc comment, and verification rules"}
+{"file": ".trellis/spec/engineering/architecture.md", "reason": "Single-owner architecture and module responsibility rules"}
+{"file": ".trellis/spec/engineering/data-contracts.md", "reason": "External data validation and missing-vs-default contract rules"}
+{"file": ".trellis/spec/engineering/errors-and-logging.md", "reason": "Error preservation and failure handling rules"}
+{"file": ".trellis/spec/engineering/testing.md", "reason": "Isolated contract testing, obsolete fixture update, and anti-shackle rules"}
+{"file": ".trellis/spec/build/runtime-artifacts.md", "reason": "Runtime directory ownership and installed executable swap rules"}
+{"file": ".trellis/spec/guides/planning.md", "reason": "Pre-implementation legacy test audit and executable plan rules"}
+{"file": ".trellis/spec/guides/agent-coordination.md", "reason": "Subagent role ownership, commit ban, and shared environment rules"}
+{"file": ".trellis/spec/guides/tool-use.md", "reason": "File tool editing and diff scope rules"}
+{"file": ".trellis/spec/guides/writing.md", "reason": "Strict ASD-STE100 writing rules for docs, specs, and code comments"}
+{"file": ".trellis/tasks/12-16-fix-context-display-and-compact-cache/research/live-context-double-scaling.md", "reason": "Verified agy 1.5.30 version boundary, BuildStatusLineData disassembly, and mixed legacy fixture root cause"}
+{"file": ".trellis/tasks/12-16-fix-context-display-and-compact-cache/research/compaction-cache-miss-audit.md", "reason": "Verified 1,525-store compaction audit and step_type 23 status=3 vs status=5 findings"}
