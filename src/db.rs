@@ -42,31 +42,38 @@ pub(crate) struct StepMetadata {
     pub(crate) tool_name: Option<String>,
 }
 
-/// Classifies SQLite and protobuf steps for metrics.
+/// Classifies SQLite and protobuf steps for session metrics.
 #[derive(Clone, Copy)]
 pub(crate) enum StepKind {
-    /// Completed planner step.
+    /// Marks a completed planner step.
     Done,
-    /// Running planner step.
+    /// Marks a running planner step.
     Running,
-    /// Planner step with a cleared, canceled, or error status.
+    /// Marks a planner or checkpoint step with a cleared, canceled, or error status.
     Partial,
-    /// Checkpoint step.
+    /// Marks a completed compaction checkpoint step.
     Checkpoint,
-    /// Running tool call step.
+    /// Marks a running tool call step.
     ToolRunning,
 }
 
-/// Maps numeric `step_type` and `status` wire enums to a [`StepKind`].
+/// Maps numeric `step_type` and `status` wire values to a [`StepKind`].
 ///
-/// `step_type = 15` marks planner turns (`3` done, `8` running, `5..=7` partial).
-/// `step_type = 23` marks compaction checkpoints, and `status = 2` on any other type marks a running tool call.
+/// - `step_type = 15` marks planner turns (`3` completed, `8` generating, and `5..=7` cleared,
+///   canceled, or failed).
+/// - `step_type = 23` marks checkpoints: only `status = 3` completes history compaction and
+///   invalidates the cached prompt prefix.
+/// - `step_type = 23` with `status = 5..=7` marks cleared anchor snapshots (`5`) or aborted
+///   compactions (`6..=7`) that leave history and cache prefixes intact. They map to
+///   [`StepKind::Partial`] so `session_used` counts their tokens without resetting cache-miss state
+///   or incrementing `expected_rebuilds`.
+/// - `status = 2` on any other `step_type` marks a running tool call.
 pub(crate) fn classify_step(step_type: u64, status: u64) -> Option<StepKind> {
     match (step_type, status) {
         (15, 3) => Some(StepKind::Done),
         (15, 8) => Some(StepKind::Running),
-        (15, 5..=7) => Some(StepKind::Partial),
-        (23, _) => Some(StepKind::Checkpoint),
+        (15 | 23, 5..=7) => Some(StepKind::Partial),
+        (23, 3) => Some(StepKind::Checkpoint),
         (step_type, 2) if step_type != 15 && step_type != 23 => Some(StepKind::ToolRunning),
         _ => None,
     }
@@ -520,7 +527,7 @@ pub(crate) fn fold_session_steps<T>(
     read_breakdown: bool,
     init: impl Fn() -> T,
     mut fold: impl FnMut(&mut T, Step),
-) -> Result<Option<(T, Option<ContextBreakdown>)>> {
+) -> Result<(T, Option<ContextBreakdown>)> {
     let mut wal_os = path.as_os_str().to_os_string();
     wal_os.push("-wal");
     let wal_path = PathBuf::from(wal_os);
@@ -543,7 +550,7 @@ pub(crate) fn fold_session_steps<T>(
         let mut accumulator = init();
         {
             let mut statement = connection.prepare(
-                "SELECT step_type, status, CASE WHEN length(metadata) <= ?1 THEN metadata END FROM steps WHERE (step_type = 15 AND status IN (3, 5, 6, 7, 8)) OR step_type = 23 OR (step_type NOT IN (15, 23) AND status = 2) ORDER BY idx",
+                "SELECT step_type, status, CASE WHEN length(metadata) <= ?1 THEN metadata END FROM steps WHERE (step_type = 15 AND status IN (3, 5, 6, 7, 8)) OR (step_type = 23 AND status IN (3, 5, 6, 7)) OR (step_type NOT IN (15, 23) AND status = 2) ORDER BY idx",
             )?;
             let mut rows = statement.query([STEP_METADATA_LIMIT as i64])?;
             while let Some(row) = rows.next()? {
@@ -579,7 +586,7 @@ pub(crate) fn fold_session_steps<T>(
     };
 
     let result = read(wal_metadata.is_none(), &mut fold);
-    let output = match result {
+    match result {
         Err(error)
             if wal_metadata
                 .as_ref()
@@ -590,11 +597,10 @@ pub(crate) fn fold_session_steps<T>(
                 .map_err(|_| rusqlite::Error::InvalidPath(wal_path.to_path_buf()))?;
             let mut byte = [0];
             match wal.read(&mut byte) {
-                Ok(0) => read(true, &mut fold)?,
-                _ => return Err(error),
+                Ok(0) => read(true, &mut fold),
+                _ => Err(error),
             }
         }
-        result => result?,
-    };
-    Ok(Some(output))
+        result => result,
+    }
 }

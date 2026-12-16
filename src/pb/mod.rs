@@ -398,7 +398,9 @@ fn read_pb_cache(
 ) -> Option<(Vec<db::Step>, Option<db::ContextBreakdown>)> {
     let fingerprint = file_fingerprint(metadata)?;
     let value = read_cache_json(cache_path)?;
-    if !validate_cache_header(&value, path, fingerprint) {
+    // Schema version 2 separates completed checkpoints (23, 3) from partial checkpoints (23, 5..=7).
+    // Reject version 1 headers so the reader decodes the source .pb file with current step kinds.
+    if !validate_cache_header(&value, 2, path, fingerprint) {
         return None;
     }
     let step_values = value.get("steps")?.as_array()?;
@@ -456,7 +458,7 @@ fn write_pb_cache(
         ]),
         None => Value::Null,
     };
-    let mut value = cache_header(path, fingerprint);
+    let mut value = cache_header(2, path, fingerprint);
     value.insert("steps".to_owned(), Value::Array(step_values));
     value.insert("breakdown".to_owned(), breakdown);
     let _ = crate::write_json_atomic(cache_path, &Value::Object(value));
@@ -569,9 +571,14 @@ pub(super) fn file_fingerprint(metadata: &fs::Metadata) -> Option<[u64; 5]> {
     }
 }
 
-/// Checks cache field `v` equals 1, the exact encoded `path` bytes, and the `fingerprint`.
-pub(super) fn validate_cache_header(value: &Value, path: &Path, fingerprint: [u64; 5]) -> bool {
-    value.get("v").and_then(Value::as_u64) == Some(1)
+/// Validates `v == version`, full `path`, and `[size, mtime_secs, mtime_nanos, dev, ino]` in `fp`.
+pub(super) fn validate_cache_header(
+    value: &Value,
+    version: u64,
+    path: &Path,
+    fingerprint: [u64; 5],
+) -> bool {
+    value.get("v").and_then(Value::as_u64) == Some(version)
         && value
             .get("path")
             .and_then(Value::as_str)
@@ -579,10 +586,10 @@ pub(super) fn validate_cache_header(value: &Value, path: &Path, fingerprint: [u6
         && value.get("fp").and_then(json_u64_array::<5>) == Some(fingerprint)
 }
 
-/// Builds a JSON cache header with `v` set to 1, the encoded path, and the fingerprint.
-pub(super) fn cache_header(path: &Path, fingerprint: [u64; 5]) -> Map<String, Value> {
+/// Builds a JSON cache header with `v` set to `version`, `path`, and `fp` metadata values.
+pub(super) fn cache_header(version: u64, path: &Path, fingerprint: [u64; 5]) -> Map<String, Value> {
     let mut value = Map::new();
-    value.insert("v".to_owned(), json!(1));
+    value.insert("v".to_owned(), json!(version));
     value.insert("path".to_owned(), json!(path.to_string_lossy()));
     value.insert("fp".to_owned(), json!(fingerprint));
     value

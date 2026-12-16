@@ -72,8 +72,6 @@ pub(crate) struct SessionMetrics {
     pub(crate) thinking_observed: bool,
     /// `(tool_name, created_ms)` for each running tool step.
     pub(crate) running_tools: Vec<(String, i64)>,
-    /// Antigravity auto-compact limit (`max_context_tokens`) from generator metadata, used for context fill percentages.
-    pub(crate) autocompact_window: Option<u64>,
 }
 
 /// Maximum UTF-8 bytes kept for one `subagents[].role` or bridge agent description.
@@ -158,6 +156,27 @@ fn normalize_subagents_and_collect_bridge_agents(object: &mut Map<String, Value>
     agents
 }
 
+/// Checks whether `raw_version` parses as `major.minor.patch >= 1.5.30` before any `-` or `+` suffix.
+///
+/// Versions before `1.5.30` compute `used_percentage` over `context_window_size` while
+/// `total_input_tokens` can lag.
+/// Versions at or above `1.5.30` keep raw capacity in `context_window_size` and compute
+/// `used_percentage` against the active auto-compact limit.
+fn is_agy_1_5_30_or_newer(raw_version: Option<&str>) -> bool {
+    raw_version
+        .and_then(|v| v.split(['-', '+']).next())
+        .and_then(|core| {
+            let mut parts = core.split('.');
+            let ver = (
+                parts.next()?.parse::<u64>().ok()?,
+                parts.next()?.parse::<u64>().ok()?,
+                parts.next()?.parse::<u64>().ok()?,
+            );
+            parts.next().is_none().then_some(ver)
+        })
+        .is_some_and(|ver| ver >= (1, 5, 30))
+}
+
 /// Enriches statusline JSON from the newest session store, updates bridge state, and returns hook data.
 pub(crate) fn enrich_session(
     object: &mut Map<String, Value>,
@@ -167,29 +186,42 @@ pub(crate) fn enrich_session(
     model_display: Option<&str>,
     now_ms: i64,
 ) -> SessionOutcome {
+    let modern_agy = is_agy_1_5_30_or_newer(object.get("version").and_then(Value::as_str));
     let bridge_agents = normalize_subagents_and_collect_bridge_agents(object);
-    let input_context = resolve_input_context(object);
+    let has_context_window = object.get("context_window").is_some_and(Value::is_object);
     let model_label = model_display.or(model_id);
-    let session_metrics = load_session_metrics(
-        home,
-        session_id,
-        model_label,
-        now_ms,
-        input_context,
-        &bridge_agents,
+    let (session_metrics, breakdown, bridge_path) =
+        load_session_metrics(home, session_id, now_ms, has_context_window);
+    let [current_opt, window_opt, threshold, fallback_used] = reconcile_context_window(
+        object,
+        modern_agy,
+        session_metrics.as_ref(),
+        breakdown.as_ref().and_then(|b| b.max_context_tokens),
     );
+    if let (Some(bridge_path), Some(session_id)) = (bridge_path.as_deref(), session_id) {
+        let bridge_context =
+            serialize_bridge_context(current_opt, window_opt, threshold, breakdown.as_ref());
+        sync_bridge(
+            bridge_path,
+            session_id,
+            model_label,
+            now_ms,
+            session_metrics.as_ref(),
+            bridge_context,
+            &bridge_agents,
+        );
+    }
     enrich_session_fields(
         object,
         session_metrics.as_ref(),
-        input_context,
+        fallback_used,
         model_label,
         now_ms,
     );
-    enrich_context_window(object, session_metrics.as_ref(), input_context);
     let usage_cost = fill_cost(
         object,
         session_metrics.as_ref(),
-        input_context,
+        current_opt,
         model_id,
         model_display,
     );
@@ -202,17 +234,28 @@ pub(crate) fn enrich_session(
     }
 }
 
+/// Loads folded session metrics, the context breakdown, and the writable bridge path.
+///
+/// Returns `None` for the bridge path after store errors so callers skip bridge writes.
 fn load_session_metrics(
     home: Option<&Path>,
     session_id: Option<&str>,
-    model_label: Option<&str>,
     now_ms: i64,
-    input_context: Option<[u64; 3]>,
-    bridge_agents: &[Value],
-) -> Option<SessionMetrics> {
-    let session_id = session_id?;
-    let safe_session_key = validate_session_id(session_id)?;
-    let home = home?;
+    has_context_window: bool,
+) -> (
+    Option<SessionMetrics>,
+    Option<db::ContextBreakdown>,
+    Option<PathBuf>,
+) {
+    let Some(session_id) = session_id else {
+        return (None, None, None);
+    };
+    let Some(safe_session_key) = validate_session_id(session_id) else {
+        return (None, None, None);
+    };
+    let Some(home) = home else {
+        return (None, None, None);
+    };
     // Write bridge files only under CCLINE_HOME (never CLAUDE_CONFIG_DIR) and only when that directory exists.
     let ccline_home = non_empty_env("CCLINE_HOME")
         .map(PathBuf::from)
@@ -229,10 +272,13 @@ fn load_session_metrics(
     let wal_path = PathBuf::from(wal_os);
     let pb_path = conversations.join(format!("{session_id}.pb"));
     // Keep existing bridge files on transient I/O or SQLite busy errors. Delete them on permanent failures.
-    let remove_bridge = || {
-        if let Some(path) = &bridge_path {
-            let _ = fs::remove_file(path);
+    let fail_store = |permanent: bool| {
+        if permanent {
+            if let Some(path) = bridge_path.as_deref() {
+                let _ = fs::remove_file(path);
+            }
         }
+        (None, None, None)
     };
     let prepared = (|| {
         let db_meta = inspect_regular_file(&db_path)?;
@@ -244,12 +290,7 @@ fn load_session_metrics(
     })();
     let (wal_meta, pb_meta, db_time, pb_time) = match prepared {
         Ok(values) => values,
-        Err(error) => {
-            if !is_transient_io(&error) {
-                remove_bridge();
-            }
-            return None;
-        }
+        Err(error) => return fail_store(!is_transient_io(&error)),
     };
     // Prefer .pb over .db only when .pb is strictly newer than both .db and .db-wal.
     let selected_pb = match (pb_time, pb_meta) {
@@ -258,139 +299,120 @@ fn load_session_metrics(
         }
         _ => None,
     };
-    // Read gen_metadata whenever bridge or context percentages need autocompact_window, even without ccline.
-    let read_breakdown = bridge_path.is_some() || input_context.is_some();
-    let mut metrics = SessionMetrics::default();
-    let mut breakdown = None;
-    if let Some((pb_time, pb_meta)) = selected_pb {
-        let modified_ms = match system_time_ms(pb_time) {
-            Ok(value) => value,
-            Err(_) => {
-                remove_bridge();
-                return None;
-            }
-        };
+    let Some(store_time) = selected_pb
+        .as_ref()
+        .map(|(pb_time, _)| *pb_time)
+        .or(db_time)
+    else {
+        return (None, None, bridge_path);
+    };
+    let Ok(modified_ms) = system_time_ms(store_time) else {
+        return fail_store(true);
+    };
+    // Read gen_metadata without ccline whenever session context needs the context breakdown.
+    let read_breakdown = bridge_path.is_some() || has_context_window;
+    if let Some((_, pb_meta)) = selected_pb {
         let mut accumulator = MetricsAccumulator::new(modified_ms, now_ms);
-        let folded = pb::fold_session_steps(
+        match pb::fold_session_steps(
             &pb_path,
             &pb_meta,
             home,
             &safe_session_key,
             read_breakdown,
             |step| accumulator.fold(step),
-        );
-        match folded {
-            Ok(Some(pb_breakdown)) => {
-                metrics = accumulator.metrics;
-                breakdown = pb_breakdown;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                if !is_transient_io(&error) {
-                    remove_bridge();
-                }
-                return None;
-            }
+        ) {
+            Ok(Some(pb_breakdown)) => (Some(accumulator.metrics), pb_breakdown, bridge_path),
+            Ok(None) => (None, None, bridge_path),
+            Err(error) => fail_store(!is_transient_io(&error)),
         }
-    } else if let Some(db_time) = db_time {
-        let modified_ms = match system_time_ms(db_time) {
-            Ok(value) => value,
-            Err(_) => {
-                remove_bridge();
-                return None;
-            }
-        };
-        let folded = db::fold_session_steps(
+    } else {
+        match db::fold_session_steps(
             &db_path,
             wal_meta,
             read_breakdown,
             || MetricsAccumulator::new(modified_ms, now_ms),
             |accumulator, step| accumulator.fold(step),
-        );
-        match folded {
-            Ok(Some((accumulator, db_breakdown))) => {
-                metrics = accumulator.metrics;
-                breakdown = db_breakdown;
+        ) {
+            Ok((accumulator, db_breakdown)) => {
+                (Some(accumulator.metrics), db_breakdown, bridge_path)
             }
-            Ok(None) => {}
-            Err(error) => {
-                if !db::is_sqlite_busy(&error) {
-                    remove_bridge();
-                }
-                return None;
-            }
+            Err(error) => fail_store(!db::is_sqlite_busy(&error)),
         }
     }
-    if let Some(window) = breakdown
-        .as_ref()
-        .and_then(|breakdown| breakdown.max_context_tokens)
+}
+
+/// Writes or removes the session bridge file when the store state permits publication.
+fn sync_bridge(
+    bridge_path: &Path,
+    session_id: &str,
+    model_label: Option<&str>,
+    now_ms: i64,
+    state: Option<&SessionMetrics>,
+    bridge_context: Option<Value>,
+    bridge_agents: &[Value],
+) {
+    let bridge_tools: Vec<Value> = state
+        .map(|metrics| {
+            metrics
+                .running_tools
+                .iter()
+                .map(|(name, since)| json!({"name": name, "since": since}))
+                .collect()
+        })
+        .unwrap_or_default();
+    let turn = state.and_then(|metrics| metrics.turn.as_ref());
+    if bridge_context.is_some()
+        || turn.is_some()
+        || !bridge_tools.is_empty()
+        || !bridge_agents.is_empty()
     {
-        metrics.autocompact_window = Some(window);
-    }
-    if let Some(bridge_path) = &bridge_path {
-        let bridge_context = serialize_bridge_context(
-            input_context.map(|[current, window, _]| [current, window]),
-            breakdown.as_ref(),
-        );
-        let bridge_tools: Vec<Value> = metrics
-            .running_tools
-            .iter()
-            .map(|(name, since)| json!({"name": name, "since": since}))
-            .collect();
-        if bridge_context.is_some()
-            || metrics.turn.is_some()
-            || !bridge_tools.is_empty()
-            || !bridge_agents.is_empty()
-        {
-            let mut bridge = json!({"v": 1, "session": session_id, "updated_at": now_ms});
-            if let Some(turn) = &metrics.turn {
-                let mut value = json!({
-                    "model": model_label,
-                    "ttft_ms": turn.ttft_ms,
-                    "tps": turn.tps,
-                });
-                if let Some((duration_ms, output_tokens, ended_at)) = turn.completed {
-                    value["duration_ms"] = json!(duration_ms);
-                    value["output_tokens"] = json!(output_tokens);
-                    value["ended_at"] = json!(ended_at);
-                }
-                bridge["turn"] = value;
-            }
-            if let Some(context) = bridge_context {
-                bridge["context"] = context;
-            }
-            if !bridge_tools.is_empty() {
-                bridge["tools"] = Value::Array(bridge_tools);
-            }
-            if !bridge_agents.is_empty() {
-                bridge["agents"] = Value::Array(bridge_agents.to_vec());
-            }
-            let prior = fs::read(bridge_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-            // Skip unchanged bridge writes across v, session, context, turn, tools, and agents. Refresh them hourly.
-            let unchanged = prior.as_ref().is_some_and(|prior| {
-                ["v", "session", "context", "turn", "tools", "agents"]
-                    .into_iter()
-                    .all(|key| prior[key] == bridge[key])
-                    && prior["updated_at"]
-                        .as_i64()
-                        .is_some_and(|updated_at| now_ms.saturating_sub(updated_at) < 3_600_000)
+        let mut bridge = json!({"v": 1, "session": session_id, "updated_at": now_ms});
+        if let Some(turn) = turn {
+            let mut value = json!({
+                "model": model_label,
+                "ttft_ms": turn.ttft_ms,
+                "tps": turn.tps,
             });
-            if !unchanged {
-                write_json_atomic(bridge_path, &bridge);
+            if let Some((duration_ms, output_tokens, ended_at)) = turn.completed {
+                value["duration_ms"] = json!(duration_ms);
+                value["output_tokens"] = json!(output_tokens);
+                value["ended_at"] = json!(ended_at);
             }
-        } else {
-            let _ = fs::remove_file(bridge_path);
+            bridge["turn"] = value;
         }
+        if let Some(context) = bridge_context {
+            bridge["context"] = context;
+        }
+        if !bridge_tools.is_empty() {
+            bridge["tools"] = Value::Array(bridge_tools);
+        }
+        if !bridge_agents.is_empty() {
+            bridge["agents"] = Value::Array(bridge_agents.to_vec());
+        }
+        let prior = fs::read(bridge_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        // Skip unchanged bridge writes across v, session, context, turn, tools, and agents. Refresh them hourly.
+        let unchanged = prior.as_ref().is_some_and(|prior| {
+            ["v", "session", "context", "turn", "tools", "agents"]
+                .into_iter()
+                .all(|key| prior[key] == bridge[key])
+                && prior["updated_at"]
+                    .as_i64()
+                    .is_some_and(|updated_at| now_ms.saturating_sub(updated_at) < 3_600_000)
+        });
+        if !unchanged {
+            write_json_atomic(bridge_path, &bridge);
+        }
+    } else {
+        let _ = fs::remove_file(bridge_path);
     }
-    Some(metrics)
 }
 
 fn enrich_session_fields(
     object: &mut Map<String, Value>,
     state: Option<&SessionMetrics>,
-    input_context: Option<[u64; 3]>,
+    fallback_used: Option<u64>,
     model_label: Option<&str>,
     now_ms: i64,
 ) {
@@ -506,7 +528,7 @@ fn enrich_session_fields(
     let session_used = state
         .map(|metrics| metrics.session_used)
         .filter(|&used| used > 0)
-        .or_else(|| input_context.map(|[_, _, fallback]| fallback))
+        .or(fallback_used)
         .unwrap_or(0);
     if absent(object, "output_style") && session_used > 0 {
         object.insert(
@@ -516,71 +538,128 @@ fn enrich_session_fields(
     }
 }
 
-fn enrich_context_window(
+/// Reconciles `context_window` in place and returns `[current_input, window, threshold, fallback_used]`.
+///
+/// - For `agy < 1.5.30` (`modern_agy == false`), computes representable
+///   `total_input_tokens = round(used_percentage / 100 * raw_window)` from nonnegative usage and
+///   positive `raw_window`, or reads `total_input_tokens` or `current_usage`.
+///   Uses the valid `max_context_tokens` limit as `threshold`.
+/// - For `agy >= 1.5.30` (`modern_agy == true`), reads `total_input_tokens` or `current_usage` and
+///   infers `limit = min(round(total_input_tokens * 100 / used_percentage), raw_window)` on
+///   positive pairs with `raw_window`.
+///   Uses the inferred limit as `threshold` below `raw_window`, omits `threshold` at `raw_window`,
+///   and falls back to the valid `max_context_tokens` limit otherwise.
+/// - Writes `context_window_size` when a limit narrows or supplies the window, recomputes
+///   active-limit percentages, and clamps modern `used_percentage` above `100.0`.
+fn reconcile_context_window(
     object: &mut Map<String, Value>,
+    modern_agy: bool,
     state: Option<&SessionMetrics>,
-    input_context: Option<[u64; 3]>,
-) {
-    // Recompute fill percentages against autocompact_window when known.
-    // resolve_input_context already derived raw total_input_tokens against full context_window_size.
-    if let Some(Value::Object(context)) = object.get_mut("context_window") {
-        let autocompact = match (
-            state.and_then(|state| state.autocompact_window),
-            input_context,
+    raw_db_limit: Option<u64>,
+) -> [Option<u64>; 4] {
+    let Some(Value::Object(context)) = object.get_mut("context_window") else {
+        return [None, raw_db_limit, raw_db_limit, None];
+    };
+    let raw_window = context
+        .get("context_window_size")
+        .and_then(Value::as_u64)
+        .filter(|&w| w > 0);
+    let db_limit = raw_db_limit.filter(|&lim| raw_window.is_none_or(|raw| raw >= lim));
+    let used_pct = context
+        .get("used_percentage")
+        .and_then(Value::as_f64)
+        .filter(|&p| p.is_finite() && p >= 0.0);
+    let stdin_total = context.get("total_input_tokens").and_then(Value::as_u64);
+    let usage = context.get("current_usage").and_then(current_usage_array);
+    let uncached = usage.map(|[inp, _, cc, _]| inp.saturating_add(cc));
+    let usage_in = uncached
+        .zip(usage)
+        .map(|(u, [_, _, _, cr])| u.saturating_add(cr));
+    let (current_opt, threshold) = if !modern_agy {
+        let current_opt = if let Some(scaled) = used_pct
+            .zip(raw_window)
+            .map(|(pct, win)| (pct / 100.0 * win as f64).round())
+            .filter(|&scaled| scaled < u64::MAX as f64)
+            .map(|scaled| scaled as u64)
+        {
+            context.insert("total_input_tokens".to_owned(), json!(scaled));
+            Some(scaled)
+        } else {
+            stdin_total.or(usage_in)
+        };
+        (current_opt, db_limit)
+    } else {
+        let current_opt = stdin_total.or(usage_in);
+        let threshold = match (
+            stdin_total.filter(|&total| total > 0),
+            used_pct.filter(|&pct| pct > 0.0),
+            raw_window,
         ) {
-            (Some(limit), Some([current, _, _])) => {
-                let pct = ((current as f64 / limit as f64) * 100.0).clamp(0.0, 100.0);
-                context.insert("used_percentage".to_owned(), json!(pct));
-                context.insert(
-                    "remaining_percentage".to_owned(),
-                    json!((100.0 - pct).clamp(0.0, 100.0)),
-                );
-                Some(pct)
+            (Some(total), Some(pct), Some(win)) => {
+                let raw_imp = (total as f64 * 100.0 / pct).round();
+                if (1.0..u64::MAX as f64).contains(&raw_imp) {
+                    let imp = (raw_imp as u64).min(win);
+                    (imp < win).then_some(imp)
+                } else {
+                    db_limit
+                }
             }
-            _ => None,
+            _ => db_limit,
         };
-        let used_percentage = match autocompact {
-            Some(pct) => Some(pct),
-            None => context
-                .get("used_percentage")
-                .and_then(Value::as_f64)
-                .filter(|pct| *pct >= 0.0),
-        };
-        if autocompact.is_none() && absent(context, "remaining_percentage") {
-            if let Some(pct) = used_percentage {
-                context.insert(
-                    "remaining_percentage".to_owned(),
-                    json!((100.0 - pct).clamp(0.0, 100.0)),
-                );
-            }
-        }
-        if absent(context, "current_usage") && used_percentage != Some(0.0) {
-            if let Some([input, output, cached]) = state.and_then(|metrics| metrics.latest_usage) {
-                context.insert(
-                    "current_usage".to_owned(),
-                    json!({
-                        "input_tokens": input,
-                        "output_tokens": output,
-                        "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": cached,
-                    }),
-                );
-            } else if let Some(current) = input_context
-                .map(|[current, _, _]| current)
-                .filter(|current| *current > 0)
-            {
-                context.insert(
-                    "current_usage".to_owned(),
-                    json!({
-                        "input_tokens": current,
-                        "output_tokens": 0,
-                        "cache_creation_input_tokens": 0,
-                        "cache_read_input_tokens": 0,
-                    }),
-                );
-            }
+        (current_opt, threshold)
+    };
+    let window = threshold.or(raw_window);
+    if let Some(win) = window {
+        if raw_window != Some(win) {
+            context.insert("context_window_size".to_owned(), json!(win));
         }
     }
+    let new_used = if let (Some(lim), Some(cur)) = (threshold, current_opt) {
+        Some((cur as f64 * 100.0 / lim as f64).clamp(0.0, 100.0))
+    } else if modern_agy && used_pct.is_some_and(|p| p > 100.0) {
+        Some(100.0)
+    } else {
+        None
+    };
+    if let Some(pct) = new_used {
+        context.insert("used_percentage".to_owned(), json!(pct));
+        context.insert(
+            "remaining_percentage".to_owned(),
+            json!((100.0 - pct).clamp(0.0, 100.0)),
+        );
+    } else if absent(context, "remaining_percentage") {
+        if let Some(pct) = used_pct {
+            context.insert(
+                "remaining_percentage".to_owned(),
+                json!((100.0 - pct).clamp(0.0, 100.0)),
+            );
+        }
+    }
+    let total_out = context
+        .get("total_output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let fallback_used = uncached
+        .or(current_opt)
+        .map(|u| u.saturating_add(total_out));
+    if absent(context, "current_usage") && new_used.or(used_pct) != Some(0.0) {
+        let backfilled = state
+            .and_then(|metrics| metrics.latest_usage)
+            .map(|[inp, out, cached]| [inp, out, 0, cached])
+            .or_else(|| current_opt.filter(|&c| c > 0).map(|c| [c, 0, 0, 0]));
+        if let Some([inp, out, cc, cr]) = backfilled {
+            context.insert(
+                "current_usage".to_owned(),
+                json!({
+                    "input_tokens": inp,
+                    "output_tokens": out,
+                    "cache_creation_input_tokens": cc,
+                    "cache_read_input_tokens": cr,
+                }),
+            );
+        }
+    }
+    [current_opt, window, threshold, fallback_used]
 }
 
 /// Prior and latest usage plus their estimated cost.
@@ -598,7 +677,7 @@ struct SessionUsageCost {
 fn fill_cost(
     object: &mut Map<String, Value>,
     state: Option<&SessionMetrics>,
-    input_context: Option<[u64; 3]>,
+    current_input: Option<u64>,
     model_id: Option<&str>,
     model_display: Option<&str>,
 ) -> SessionUsageCost {
@@ -608,17 +687,12 @@ fn fill_cost(
         .and_then(current_usage_array);
     if absent(object, "exceeds_200k_tokens") {
         let usage_exceeds = stdin_usage.map(|usage| usage_sum(usage) > 200_000);
-        let exceeds =
-            usage_exceeds.or_else(|| input_context.map(|[current, _, _]| current > 200_000));
+        let exceeds = usage_exceeds.or_else(|| current_input.map(|current| current > 200_000));
         if let Some(exceeds) = exceeds {
             object.insert("exceeds_200k_tokens".to_owned(), json!(exceeds));
         }
     }
-    let (prior_usage, latest_usage) = split_session_usage(
-        state,
-        stdin_usage,
-        input_context.map(|[current, _, _]| current),
-    );
+    let (prior_usage, latest_usage) = split_session_usage(state, stdin_usage, current_input);
     // Existing total_cost_usd suppresses synthesis. Existing total_usd populates total_cost_usd. Invalid cost blocks synthesis.
     let mut upstream = None;
     let mut blocked = false;
@@ -686,46 +760,6 @@ fn fill_cost(
         prior_cost_usd,
         latest_cost_usd,
     }
-}
-
-/// Derives `[current, window, fallback_session_used]` from `context_window` before percentage overrides.
-///
-/// Recomputes `total_input_tokens` from `used_percentage * context_window_size` because `agy` measures
-/// incoming `used_percentage` against full model capacity even when `total_input_tokens` lags.
-fn resolve_input_context(object: &mut Map<String, Value>) -> Option<[u64; 3]> {
-    let context = object
-        .get_mut("context_window")
-        .filter(|value| value.is_object())?;
-    let window = context["context_window_size"]
-        .as_u64()
-        .filter(|window| *window > 0)?;
-    if let Some(tokens) = context["used_percentage"]
-        .as_f64()
-        .filter(|pct| *pct >= 0.0)
-        .map(|pct| (pct / 100.0 * window as f64).round())
-        .filter(|scaled| *scaled < u64::MAX as f64)
-    {
-        context["total_input_tokens"] = json!(tokens as u64);
-    }
-    let usage = &context["current_usage"];
-    let uncached = usage.is_object().then(|| {
-        usage["input_tokens"]
-            .as_u64()
-            .unwrap_or(0)
-            .saturating_add(usage["cache_creation_input_tokens"].as_u64().unwrap_or(0))
-    });
-    let current = context["total_input_tokens"].as_u64().unwrap_or_else(|| {
-        uncached
-            .unwrap_or(0)
-            .saturating_add(usage["cache_read_input_tokens"].as_u64().unwrap_or(0))
-    });
-    Some([
-        current,
-        window,
-        uncached
-            .unwrap_or(current)
-            .saturating_add(context["total_output_tokens"].as_u64().unwrap_or(0)),
-    ])
 }
 
 fn current_usage_array(value: &Value) -> Option<[u64; 4]> {
@@ -796,8 +830,11 @@ fn format_tenths(tenths: u64, suffix: &str) -> String {
     }
 }
 
+/// Builds the `bridge.context` JSON object from the active `window` and optional auto-compact `threshold`.
 fn serialize_bridge_context(
-    input_context: Option<[u64; 2]>,
+    current_opt: Option<u64>,
+    window: Option<u64>,
+    threshold: Option<u64>,
     breakdown: Option<&db::ContextBreakdown>,
 ) -> Option<Value> {
     /// Labels matching [`db::ContextBreakdown::categories`] slots `0..7`.
@@ -810,7 +847,7 @@ fn serialize_bridge_context(
         "Custom agents",
         "Messages",
     ];
-    // Measure bridge context.window and free space against autocompact_window when present.
+    // Measure bridge context.window, threshold, and free space against the active limit when present.
     let (used, mut categories) =
         if let Some(b) = breakdown.filter(|b| b.categories.iter().any(|&tokens| tokens > 0)) {
             let categories: Vec<Value> = CATEGORY_NAMES
@@ -821,21 +858,19 @@ fn serialize_bridge_context(
                 .collect();
             let used = b
                 .estimated_tokens_used
-                .or_else(|| input_context.map(|[current, _]| current))
+                .or(current_opt)
                 .unwrap_or_else(|| b.categories.iter().copied().fold(0u64, u64::saturating_add));
             (used, categories)
         } else {
-            let [current, _] = input_context?;
+            let current = current_opt?;
             (
                 current,
                 vec![json!({"name": "Messages", "kind": "used", "tokens": current})],
             )
         };
-    let autocompact_window = breakdown.and_then(|b| b.max_context_tokens);
-    let window = autocompact_window.or_else(|| input_context.map(|[_, window]| window));
     let mut map = Map::new();
     map.insert("auto".to_owned(), json!(true));
-    if let Some(threshold) = autocompact_window {
+    if let Some(threshold) = threshold {
         map.insert("threshold".to_owned(), json!(threshold));
     }
     if let Some(window) = window {

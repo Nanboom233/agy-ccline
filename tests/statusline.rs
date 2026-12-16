@@ -1445,7 +1445,7 @@ fn checkpoint_counts_one_rebuild_and_api_duration_survives_token_filter() {
     let fixture = Fixture::new();
     let conn = fixture.database(true);
     add_step(&conn, 1, fixture.now_ms - 5000, 100, 900, 100, false);
-    conn.execute("INSERT INTO steps VALUES (2, 23, 0, NULL)", [])
+    conn.execute("INSERT INTO steps VALUES (2, 23, 3, NULL)", [])
         .unwrap();
     add_step(&conn, 3, fixture.now_ms - 1000, 100, 900, 100, false);
     add_step(&conn, 4, fixture.now_ms - 500, 10_000_001, 900, 100, false);
@@ -1459,7 +1459,7 @@ fn checkpoint_counts_one_rebuild_and_api_duration_survives_token_filter() {
     let fixture = Fixture::new();
     let conn = fixture.database(true);
     add_step(&conn, 1, fixture.now_ms - 1000, 100, 900, 100, false);
-    conn.execute("INSERT INTO steps VALUES (2, 23, 0, NULL)", [])
+    conn.execute("INSERT INTO steps VALUES (2, 23, 3, NULL)", [])
         .unwrap();
     drop(conn);
     let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
@@ -2759,6 +2759,11 @@ fn gen_metadata_breakdown_decodes_inline_and_large_blobs() {
 
             let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
             assert_eq!(
+                captured["context_window"]["context_window_size"],
+                json!(512_000),
+                "wal={wal} pad={padding_len}"
+            );
+            assert_eq!(
                 captured["context_window"]["used_percentage"],
                 json!(25.6),
                 "wal={wal} pad={padding_len}"
@@ -3820,7 +3825,7 @@ fn pb_extracts_keys_from_synthetic_containers() {
         assert_simple_pb_metrics(&captured);
         let cache =
             pb_cache_value(&fixture.home, "fixture-session.json").expect("pb cache should exist");
-        assert_eq!(cache["v"], 1);
+        assert_eq!(cache["v"], 2);
         assert_eq!(cache["path"], json!(pb_path.to_string_lossy()));
         assert_eq!(cache["fp"].as_array().unwrap().len(), 5);
         assert_eq!(cache["steps"].as_array().unwrap().len(), 1);
@@ -3924,7 +3929,7 @@ fn pb_encrypted_multistep_metrics_and_breakdown() {
         &[],
     );
     let partial = encode_pb_step(15, 5, &[&encode_retry_usage(400, 600, 0)], &[]);
-    let checkpoint = encode_pb_step(23, 0, &[], &[]);
+    let checkpoint = encode_pb_step(23, 3, &[], &[]);
     let empty_done = encode_pb_step(15, 3, &[&[]], &[]);
     let done_two = encode_pb_step(
         15,
@@ -3955,6 +3960,10 @@ fn pb_encrypted_multistep_metrics_and_breakdown() {
     assert_eq!(cache["misses"], 0);
     let ratio = cache["hit_ratio"].as_f64().unwrap();
     assert!((ratio - 9000.0 / 10_100.0).abs() < 1e-9, "{ratio}");
+    assert_eq!(
+        captured["context_window"]["context_window_size"],
+        json!(512_000)
+    );
     assert_eq!(
         captured["context_window"]["current_usage"],
         json!({
@@ -4103,7 +4112,7 @@ fn pb_cache_malformed_upgrade_and_live_refold() {
     for corruption in ["version", "steps", "usage", "breakdown", "fingerprint"] {
         let mut malformed = read_json(&cache_path);
         match corruption {
-            "version" => malformed["v"] = json!(2),
+            "version" => malformed["v"] = json!(99),
             "steps" => malformed["steps"] = json!("invalid"),
             "usage" => malformed["steps"][0][2] = json!([1, 2]),
             "breakdown" => malformed["breakdown"] = json!([1, 2]),
@@ -4112,7 +4121,7 @@ fn pb_cache_malformed_upgrade_and_live_refold() {
         fs::write(&cache_path, malformed.to_string()).unwrap();
         let captured = render_pb_with_binary(&fixture, &binary, &fixture.input("Gemini Fixture"));
         assert_simple_pb_metrics(&captured);
-        assert_eq!(read_json(&cache_path)["v"], 1, "{corruption}");
+        assert_eq!(read_json(&cache_path)["v"], 2, "{corruption}");
     }
 
     // A cache written without a bridge still serves a later breakdown request.
@@ -4387,7 +4396,7 @@ fn pb_and_sqlite_metrics_parity() {
         encode_pb_step(15, 3, &[], &[]),
         encode_pb_step(15, 3, &[&oversized], &[]),
         encode_pb_step(15, 5, &[&partial], &[]),
-        encode_pb_step(23, 0, &[], &[]),
+        encode_pb_step(23, 3, &[], &[]),
         encode_pb_step(15, 3, &[&done_last], &[(6, nested.as_slice())]),
         encode_pb_step(132, 2, &[&tool_metadata], &[]),
     ];
@@ -4407,7 +4416,7 @@ fn pb_and_sqlite_metrics_parity() {
         .unwrap();
     insert_step(&conn, 4, 15, 3, &oversized);
     insert_step(&conn, 5, 15, 5, &partial);
-    conn.execute("INSERT INTO steps VALUES (6, 23, 0, NULL)", [])
+    conn.execute("INSERT INTO steps VALUES (6, 23, 3, NULL)", [])
         .unwrap();
     insert_step(&conn, 7, 15, 3, &done_last);
     insert_step(&conn, 8, 132, 2, &tool_metadata);
@@ -4573,6 +4582,481 @@ fn subagent_roles_truncate_and_bridge_agents_track_active_entries() {
     assert!(bridge.get("turn").is_none());
 }
 
+#[test]
+fn agy_1_5_30_context_ceiling_alignment_and_mid_session_overrides() {
+    let fixture = Fixture::new();
+    let conn = fixture.database(false);
+    add_gen_metadata(
+        &conn,
+        1,
+        &encode_gen_metadata(151_429, 512_000, &[(Some(7), 151_429)], 0),
+    );
+    drop(conn);
+
+    let mut modern = fixture.input("Gemini Fixture");
+    modern["version"] = json!("1.5.31");
+    modern["context_window"] = json!({
+        "context_window_size": 1_048_576,
+        "total_input_tokens": 151_429,
+        "used_percentage": 29.5759765625,
+        "remaining_percentage": 85.5586051940918,
+    });
+    let captured = fixture.render_json(&modern);
+    assert_eq!(captured["version"], json!("2.1.336"));
+    assert_eq!(captured["context_window"]["total_input_tokens"], 151_429);
+    assert_eq!(captured["context_window"]["context_window_size"], 512_000);
+    assert_eq!(
+        captured["context_window"]["used_percentage"],
+        json!(29.5759765625)
+    );
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(70.4240234375)
+    );
+    assert_eq!(captured["exceeds_200k_tokens"], json!(false));
+    let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(bridge["context"]["window"], 512_000);
+    assert_eq!(bridge["context"]["threshold"], 512_000);
+    assert_eq!(bridge["context"]["used"], 151_429);
+
+    let mut semver_base = modern.clone();
+    semver_base["session_id"] = json!("semver-session");
+    semver_base["context_window"] = json!({
+        "context_window_size": 1_048_576,
+        "total_input_tokens": 64_000,
+        "used_percentage": 25.0,
+    });
+    for modern_version in ["1.5.30", "1.5.31", "1.5.30-rc.1", "2.1.258"] {
+        let mut tagged = semver_base.clone();
+        tagged["version"] = json!(modern_version);
+        let captured = fixture.render_json(&tagged);
+        assert_eq!(captured["context_window"]["total_input_tokens"], 64_000);
+        assert_eq!(captured["context_window"]["context_window_size"], 256_000);
+    }
+
+    for legacy_version in [Some(json!("1.5.14")), Some(json!("1.5.29")), None] {
+        let mut legacy = semver_base.clone();
+        match legacy_version {
+            Some(version) => {
+                legacy["version"] = version;
+            }
+            None => {
+                legacy.as_object_mut().unwrap().remove("version");
+            }
+        }
+        let captured = fixture.render_json(&legacy);
+        assert_eq!(captured["context_window"]["total_input_tokens"], 262_144);
+        assert_eq!(captured["context_window"]["context_window_size"], 1_048_576);
+        assert_eq!(captured["context_window"]["used_percentage"], json!(25.0));
+        assert_eq!(
+            captured["context_window"]["remaining_percentage"],
+            json!(75.0)
+        );
+    }
+
+    let conn = Connection::open(fixture.conversations.join("fixture-session.db")).unwrap();
+    add_gen_metadata(
+        &conn,
+        2,
+        &encode_gen_metadata(80_000, 512_000, &[(Some(7), 80_000)], 0),
+    );
+    drop(conn);
+    let mut legacy_unscaled = fixture.input("Gemini Fixture");
+    legacy_unscaled["version"] = json!("1.5.29");
+    legacy_unscaled["context_window"] = json!({
+        "context_window_size": 1_048_576,
+        "total_input_tokens": 80_000,
+    });
+    let captured = fixture.render_json(&legacy_unscaled);
+    assert_eq!(captured["context_window"]["total_input_tokens"], 80_000);
+    assert_eq!(captured["context_window"]["context_window_size"], 512_000);
+    assert_eq!(captured["context_window"]["used_percentage"], json!(15.625));
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(84.375)
+    );
+
+    // Sub-capacity integer overrides supersede max_context_tokens without snapping.
+    for (idx, tokens, expected_limit, expected_free) in [
+        (3i64, 64_000u64, 256_000u64, 192_000u64),
+        (4i64, 128_100u64, 512_400u64, 384_300u64),
+    ] {
+        let conn = Connection::open(fixture.conversations.join("fixture-session.db")).unwrap();
+        add_gen_metadata(
+            &conn,
+            idx,
+            &encode_gen_metadata(tokens, 512_000, &[(Some(7), tokens)], 0),
+        );
+        drop(conn);
+        let mut override_sub = modern.clone();
+        override_sub["context_window"] = json!({
+            "context_window_size": 1_048_576,
+            "total_input_tokens": tokens,
+            "used_percentage": 25.0,
+        });
+        let captured = fixture.render_json(&override_sub);
+        assert_eq!(captured["context_window"]["total_input_tokens"], tokens);
+        assert_eq!(
+            captured["context_window"]["context_window_size"],
+            expected_limit
+        );
+        assert_eq!(captured["context_window"]["used_percentage"], json!(25.0));
+        assert_eq!(
+            captured["context_window"]["remaining_percentage"],
+            json!(75.0)
+        );
+        let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+        assert_eq!(bridge["context"]["window"], expected_limit);
+        assert_eq!(bridge["context"]["threshold"], expected_limit);
+        assert_eq!(bridge["context"]["used"], tokens);
+        assert_eq!(
+            bridge["context"]["categories"],
+            json!([
+                {"name": "Messages", "kind": "used", "tokens": tokens},
+                {"name": "Free space", "kind": "free", "tokens": expected_free},
+            ])
+        );
+    }
+
+    // A full-window 1,048,576 override omits the threshold from bridge.context.
+    let conn = Connection::open(fixture.conversations.join("fixture-session.db")).unwrap();
+    add_gen_metadata(
+        &conn,
+        5,
+        &encode_gen_metadata(262_144, 512_000, &[(Some(7), 262_144)], 0),
+    );
+    drop(conn);
+    let mut override_full = modern.clone();
+    override_full["context_window"] = json!({
+        "context_window_size": 1_048_576,
+        "total_input_tokens": 262_144,
+        "used_percentage": 25.0,
+    });
+    let captured = fixture.render_json(&override_full);
+    assert_eq!(captured["context_window"]["total_input_tokens"], 262_144);
+    assert_eq!(captured["context_window"]["context_window_size"], 1_048_576);
+    assert_eq!(captured["context_window"]["used_percentage"], json!(25.0));
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(75.0)
+    );
+    assert_eq!(captured["exceeds_200k_tokens"], json!(true));
+    let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(bridge["context"]["window"], 1_048_576);
+    assert!(bridge["context"].get("threshold").is_none());
+    assert_eq!(bridge["context"]["used"], 262_144);
+    assert_eq!(
+        bridge["context"]["categories"],
+        json!([
+            {"name": "Messages", "kind": "used", "tokens": 262_144},
+            {"name": "Free space", "kind": "free", "tokens": 786_432},
+        ])
+    );
+
+    // The wrapper clamps modern percentages above 100% to 100.0 and 0.0.
+    let conn = Connection::open(fixture.conversations.join("fixture-session.db")).unwrap();
+    add_gen_metadata(
+        &conn,
+        6,
+        &encode_gen_metadata(1_310_720, 512_000, &[(Some(7), 1_310_720)], 0),
+    );
+    drop(conn);
+    let mut full_over_100 = modern.clone();
+    full_over_100["context_window"] = json!({
+        "context_window_size": 1_048_576,
+        "total_input_tokens": 1_310_720,
+        "used_percentage": 125.0,
+        "remaining_percentage": -25.0,
+    });
+    let captured = fixture.render_json(&full_over_100);
+    assert_eq!(captured["context_window"]["total_input_tokens"], 1_310_720);
+    assert_eq!(captured["context_window"]["context_window_size"], 1_048_576);
+    assert_eq!(captured["context_window"]["used_percentage"], json!(100.0));
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(0.0)
+    );
+    let bridge = read_json(fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(bridge["context"]["window"], 1_048_576);
+    assert!(bridge["context"].get("threshold").is_none());
+    assert_eq!(bridge["context"]["used"], 1_310_720);
+    assert_eq!(
+        bridge["context"]["categories"],
+        json!([{"name": "Messages", "kind": "used", "tokens": 1_310_720}])
+    );
+
+    // At 0%, the wrapper keeps zero tokens and omits current_usage.
+    let turn0_fixture = Fixture::new();
+    let conn = turn0_fixture.database(false);
+    add_gen_metadata(&conn, 1, &encode_gen_metadata(0, 512_000, &[], 0));
+    drop(conn);
+    let mut turn0 = turn0_fixture.input("Gemini Fixture");
+    turn0["version"] = json!("1.5.31");
+    turn0["context_window"] = json!({
+        "context_window_size": 1_048_576,
+        "total_input_tokens": 0,
+        "used_percentage": 0.0,
+    });
+    let captured = turn0_fixture.render_json(&turn0);
+    assert_eq!(captured["context_window"]["total_input_tokens"], 0);
+    assert_eq!(captured["context_window"]["context_window_size"], 512_000);
+    assert_eq!(captured["context_window"]["used_percentage"], json!(0.0));
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(100.0)
+    );
+    assert!(captured["context_window"].get("current_usage").is_none());
+
+    let conn = Connection::open(turn0_fixture.conversations.join("fixture-session.db")).unwrap();
+    add_gen_metadata(
+        &conn,
+        2,
+        &encode_gen_metadata(563_200, 512_000, &[(Some(7), 563_200)], 0),
+    );
+    drop(conn);
+    let mut over_limit = turn0_fixture.input("Gemini Fixture");
+    over_limit["version"] = json!("1.5.31");
+    over_limit["context_window"] = json!({
+        "context_window_size": 1_048_576,
+        "total_input_tokens": 563_200,
+        "used_percentage": 110.0,
+    });
+    let captured = turn0_fixture.render_json(&over_limit);
+    assert_eq!(captured["context_window"]["total_input_tokens"], 563_200);
+    assert_eq!(captured["context_window"]["context_window_size"], 512_000);
+    assert_eq!(captured["context_window"]["used_percentage"], json!(100.0));
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(0.0)
+    );
+
+    // Four-field current_usage supplies context tokens without writing total_input_tokens.
+    let windowless_fixture = Fixture::new();
+    let mut windowless_usage = windowless_fixture.input("Gemini Fixture");
+    windowless_usage["version"] = json!("1.5.31");
+    windowless_usage["context_window"] = json!({
+        "current_usage": {
+            "input_tokens": 60,
+            "output_tokens": 20,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 40,
+        }
+    });
+    let captured = windowless_fixture.render_json(&windowless_usage);
+    assert!(captured["context_window"]
+        .get("context_window_size")
+        .is_none());
+    assert!(captured["context_window"]
+        .get("total_input_tokens")
+        .is_none());
+    let bridge = read_json(
+        windowless_fixture
+            .ccline
+            .join("bridge/fixture-session.json"),
+    );
+    assert_eq!(bridge["context"]["used"], 100);
+    assert!(bridge["context"].get("window").is_none());
+    assert!(bridge["context"].get("threshold").is_none());
+
+    let exceeds_fixture = Fixture::new();
+    for (out_tok, expected) in [(1u64, false), (2u64, true)] {
+        let mut turn_usage = exceeds_fixture.input("Gemini Fixture");
+        turn_usage["version"] = json!("1.5.31");
+        turn_usage["context_window"] = json!({
+            "context_window_size": 1_048_576,
+            "total_input_tokens": 199_999,
+            "used_percentage": 25.0,
+            "current_usage": {
+                "input_tokens": 199_999,
+                "output_tokens": out_tok,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+            },
+        });
+        let captured = exceeds_fixture.render_json(&turn_usage);
+        assert_eq!(captured["exceeds_200k_tokens"], json!(expected));
+    }
+
+    // A payload without token counts keeps the limit or raw capacity and adds no zero fields.
+    let empty_fixture = Fixture::new();
+    let mut missing_sources = empty_fixture.input("Gemini Fixture");
+    missing_sources["version"] = json!("1.5.31");
+    missing_sources["context_window"] = json!({"context_window_size": 1_048_576});
+    let captured = empty_fixture.render_json(&missing_sources);
+    assert_eq!(
+        captured["context_window"],
+        json!({"context_window_size": 1_048_576})
+    );
+    assert!(captured.get("exceeds_200k_tokens").is_none());
+    assert!(captured.get("output_style").is_none());
+    assert!(!empty_fixture
+        .ccline
+        .join("bridge/fixture-session.json")
+        .exists());
+
+    let conn = empty_fixture.database(false);
+    add_gen_metadata(&conn, 1, &encode_gen_metadata(0, 512_000, &[], 0));
+    drop(conn);
+    let captured = empty_fixture.render_json(&missing_sources);
+    assert_eq!(
+        captured["context_window"],
+        json!({"context_window_size": 512_000})
+    );
+    assert!(captured.get("exceeds_200k_tokens").is_none());
+    assert!(captured.get("output_style").is_none());
+
+    let conn = Connection::open(empty_fixture.conversations.join("fixture-session.db")).unwrap();
+    add_gen_metadata(
+        &conn,
+        2,
+        &encode_gen_metadata(128_000, 512_000, &[(Some(7), 128_000)], 0),
+    );
+    drop(conn);
+    let mut missing_size = empty_fixture.input("Gemini Fixture");
+    missing_size["version"] = json!("1.5.31");
+    missing_size["context_window"] = json!({
+        "total_input_tokens": 128_000,
+        "used_percentage": 25.0,
+    });
+    let captured = empty_fixture.render_json(&missing_size);
+    assert_eq!(captured["context_window"]["context_window_size"], 512_000);
+    assert_eq!(captured["context_window"]["total_input_tokens"], 128_000);
+    assert_eq!(captured["context_window"]["used_percentage"], json!(25.0));
+    assert_eq!(
+        captured["context_window"]["remaining_percentage"],
+        json!(75.0)
+    );
+    let bridge = read_json(empty_fixture.ccline.join("bridge/fixture-session.json"));
+    assert_eq!(bridge["context"]["window"], 512_000);
+    assert_eq!(bridge["context"]["threshold"], 512_000);
+    assert_eq!(bridge["context"]["used"], 128_000);
+}
+
+#[test]
+fn non_completed_checkpoints_preserve_cache_state_and_pb_v1_cache_upgrades() {
+    let checkpoint_usage = |input: u64, output: u64| {
+        let mut metadata = Vec::new();
+        proto_bytes(&mut metadata, 9, &encode_usage(input, 1_000, output, false));
+        metadata
+    };
+
+    let fixture = Fixture::new();
+    let conn = fixture.database(true);
+    add_step(
+        &conn,
+        1,
+        fixture.now_ms - 12_000,
+        10_000,
+        1_190_000,
+        100,
+        false,
+    );
+    insert_step(&conn, 2, 23, 0, &checkpoint_usage(9_000, 900));
+    insert_step(&conn, 3, 23, 5, &checkpoint_usage(200, 20));
+    insert_step(&conn, 4, 23, 6, &checkpoint_usage(300, 30));
+    insert_step(&conn, 5, 23, 7, &checkpoint_usage(400, 40));
+    drop(conn);
+
+    let captured = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert_eq!(captured["output_style"]["name"], "11.1k used");
+    assert_eq!(captured["prompt_cache"]["requests"], 1);
+    assert_eq!(captured["prompt_cache"]["expected_rebuilds"], 0);
+    assert_eq!(captured["prompt_cache"]["misses"], 0);
+    assert_eq!(
+        captured["prompt_cache"]["recache_tokens_if_cold"],
+        1_200_000
+    );
+
+    // A cache drop after (23, 5..=7) increments misses, while (23, 3) resets the cached prefix.
+    let conn = Connection::open(fixture.conversations.join("fixture-session.db")).unwrap();
+    add_step(&conn, 6, fixture.now_ms - 8_000, 1_200_000, 0, 100, false);
+    drop(conn);
+    let uncompacted_drop = fixture.render_json(&fixture.input("Gemini Fixture"));
+    assert_eq!(uncompacted_drop["prompt_cache"]["misses"], 1);
+    assert_eq!(uncompacted_drop["prompt_cache"]["expected_rebuilds"], 0);
+
+    let compact_fixture = Fixture::new();
+    let conn = compact_fixture.database(true);
+    add_step(
+        &conn,
+        1,
+        compact_fixture.now_ms - 6_000,
+        10_000,
+        200_000,
+        100,
+        false,
+    );
+    insert_step(&conn, 2, 23, 3, &checkpoint_usage(500, 50));
+    drop(conn);
+    let mid = compact_fixture.render_json(&compact_fixture.input("Gemini Fixture"));
+    assert_eq!(mid["prompt_cache"]["misses"], 0);
+    assert_eq!(mid["prompt_cache"]["expected_rebuilds"], 0);
+    assert_eq!(
+        mid["prompt_cache"].get("recache_tokens_if_cold"),
+        Some(&Value::Null)
+    );
+
+    let conn = Connection::open(compact_fixture.conversations.join("fixture-session.db")).unwrap();
+    add_step(
+        &conn,
+        3,
+        compact_fixture.now_ms - 1_000,
+        120_000,
+        0,
+        100,
+        false,
+    );
+    drop(conn);
+    let after = compact_fixture.render_json(&compact_fixture.input("Gemini Fixture"));
+    assert_eq!(after["prompt_cache"]["requests"], 2);
+    assert_eq!(after["prompt_cache"]["misses"], 0);
+    assert_eq!(after["prompt_cache"]["expected_rebuilds"], 1);
+    assert_eq!(after["prompt_cache"]["recache_tokens_if_cold"], 120_000);
+
+    // The cache reader rejects a v1 step cache and decodes the source .pb file.
+    let pb_fixture = Fixture::new();
+    let binary = write_fixture_binary(&pb_fixture, Container::Macho);
+    let done = encode_pb_step(
+        15,
+        3,
+        &[&encode_step(
+            pb_fixture.now_ms - 4_000,
+            10_000,
+            1_190_000,
+            100,
+            false,
+        )],
+        &[],
+    );
+    let anchor = encode_pb_step(23, 5, &[&checkpoint_usage(200, 20)], &[]);
+    let plaintext = encode_trajectory(&[&done, &anchor], &[]);
+    write_pb(&pb_fixture, &encrypt_pb(PB_TEST_KEY, &plaintext));
+    let initial = render_pb_with_binary(&pb_fixture, &binary, &pb_fixture.input("Gemini Fixture"));
+    assert_eq!(initial["prompt_cache"]["expected_rebuilds"], 0);
+    assert_eq!(initial["prompt_cache"]["recache_tokens_if_cold"], 1_200_000);
+
+    let cache_path = user_cache_files(&pb_fixture.home, Some("pb"), Some("fixture-session.json"))
+        .pop()
+        .expect("pb cache");
+    let mut stale_v1 = read_json(&cache_path);
+    assert_eq!(stale_v1["v"], 2);
+    assert_eq!(stale_v1["steps"][1][0], 2);
+    stale_v1["v"] = json!(1);
+    stale_v1["steps"][1] = json!([3, null]);
+    fs::write(&cache_path, stale_v1.to_string()).unwrap();
+
+    let upgraded = render_pb_with_binary(&pb_fixture, &binary, &pb_fixture.input("Gemini Fixture"));
+    assert_eq!(upgraded["output_style"]["name"], "10.3k used");
+    assert_eq!(upgraded["prompt_cache"]["expected_rebuilds"], 0);
+    assert_eq!(
+        upgraded["prompt_cache"]["recache_tokens_if_cold"],
+        1_200_000
+    );
+    let refreshed = read_json(&cache_path);
+    assert_eq!(refreshed["v"], 2);
+    assert_eq!(refreshed["steps"][1][0], 2);
+}
+
 mod ccline_integration {
     use super::*;
 
@@ -4606,11 +5090,14 @@ left = [
     }
 
     fn install_ccline(fixture: &Fixture) -> PathBuf {
-        let ccline = ccline_available().expect("CCLINE_TEST_BIN");
         let executable = format!("ccline{}", std::env::consts::EXE_SUFFIX);
-        fs::copy(ccline, fixture.ccline.join(&executable)).unwrap();
-        fs::write(fixture.ccline.join("config.toml"), CCLINE_CONFIG).unwrap();
-        fixture.ccline.join(&executable)
+        let destination = fixture.ccline.join(&executable);
+        if !destination.exists() {
+            let ccline = ccline_available().expect("CCLINE_TEST_BIN");
+            fs::copy(ccline, &destination).unwrap();
+            fs::write(fixture.ccline.join("config.toml"), CCLINE_CONFIG).unwrap();
+        }
+        destination
     }
 
     fn render_with_ccline(fixture: &Fixture, input: &Value) -> String {
@@ -4670,7 +5157,7 @@ left = [
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 2, "{text}");
         for expected in [
-            "131k/524k",
+            "131k/512k",
             "msgs 105k · tools 12k · sys 10k (105k/10k/12k/4k)",
             "381k to compact",
             "420k used",
@@ -4683,6 +5170,34 @@ left = [
             assert!(lines[1].contains(expected), "{text}");
         }
         assert!(!text.contains("cold") && !text.contains("unused"), "{text}");
+
+        let conn = Connection::open(fixture.conversations.join("fixture-session.db")).unwrap();
+        add_gen_metadata(
+            &conn,
+            2,
+            &encode_gen_metadata(
+                151_429,
+                512_000,
+                &[
+                    (Some(1), 10_000),
+                    (Some(2), 12_000),
+                    (Some(3), 4_000),
+                    (Some(7), 125_429),
+                ],
+                0,
+            ),
+        );
+        drop(conn);
+        let mut modern = fixture.input("Gemini Fixture");
+        modern["version"] = json!("1.5.31");
+        modern["context_window"] = json!({
+            "context_window_size": 1_048_576,
+            "total_input_tokens": 151_429,
+            "used_percentage": 29.5759765625,
+        });
+        let modern_text = render_with_ccline(&fixture, &modern);
+        assert!(modern_text.contains("151k/512k"), "{modern_text}");
+        assert!(modern_text.contains("361k to compact"), "{modern_text}");
     }
 
     #[test]
@@ -4698,6 +5213,7 @@ left = [
         input["rate_limits"] = json!({"five_hour": {"used_percentage": 9}});
         input["session_name"] = json!("Existing");
         input["cost"]["total_cost_usd"] = json!(1.25);
+        input["context_window"]["total_input_tokens"] = json!(131_072);
         input["context_window"]["total_output_tokens"] = json!(2000);
         let text = render_with_ccline(&fixture, &input);
         assert!(text.contains("131k/524k"), "{text}");

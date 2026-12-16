@@ -13,6 +13,11 @@ Do not invent coverage quotas, exhaustive combination matrices, or per-function 
 Apply an existing explicit project requirement within its stated scope.
 Reuse valid verification when the candidate, inputs, and environment remain unchanged.
 Repeat a check when a changed premise or failure makes its prior result inapplicable.
+
+Test only inputs that real upstream or caller runtimes can emit.
+Never fabricate impossible inputs in tests.
+Update synthetic test fixtures whose mixed fields contradict the real upstream contract.
+Never add production branches or fallbacks for inputs that real runtimes do not emit.
 Remove tests that enforce an obsolete design.
 Do not add absence-only checks for a retired API.
 

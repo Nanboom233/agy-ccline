@@ -9,6 +9,9 @@ First, read the project code or dependency source.
 If that evidence is insufficient, use a minimal probe.
 Ask the user when the remaining unknown requires their decision.
 
+Audit failing legacy tests against the verified runtime contract before designing fallbacks.
+Flag obsolete or contradictory test fixtures for update instead of complicating production code around them.
+
 Design or plan approval does not authorize implementation.
 Get explicit implementation approval before code changes or an implement-agent dispatch.
 An existing approval remains valid for its stated scope.

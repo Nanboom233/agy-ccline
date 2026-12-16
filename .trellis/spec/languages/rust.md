@@ -9,10 +9,10 @@ Group production code into modules by responsibility:
 
 - `src/main.rs`: CLI validation, stdin and stdout rendering, guarded child execution, git and hook wiring, and shared OS, file, JSON, and cache-directory helpers.
 - `src/git.rs`: synchronous `.git` and worktree parsing plus asynchronous GitHub and GitLab pull-request caching.
-- `src/db.rs`: read-only SQLite access, shared protobuf helpers, planner and running-tool step decoding, and `gen_metadata` context-breakdown scanning.
-- `src/pb/mod.rs`: AES-256-CTR partial-seek `.pb` session reading, strict protobuf validation, plaintext `.pb` fallback, and parsed `.pb` step caching.
-- `src/pb/key.rs`: runtime 32-byte key extraction from local Mach-O, PE, and ELF `agy` executables plus `agy-key.json` caching.
-- `src/metrics.rs`: session store selection, bridge sync, subagent role bounding, quota and thinking synthesis, autocompact context percentages, and session metric calculations.
+- `src/db.rs`: read-only SQLite access, shared protobuf helpers, planner, checkpoint, and running-tool step decoding, and `gen_metadata` context-breakdown scanning.
+- `src/pb/mod.rs`: AES-256-CTR partial-seek `.pb` session reading, strict protobuf validation, plaintext `.pb` fallback, and schema `"v": 2` `.pb` step caching.
+- `src/pb/key.rs`: runtime 32-byte key extraction from local Mach-O, PE, and ELF `agy` executables plus schema `"v": 1` `agy-key.json` caching.
+- `src/metrics.rs`: session store selection, bridge sync, subagent role bounding, quota and thinking synthesis, version-aware context window reconciliation, and session metric calculations.
 - `src/hook.rs`: zero-file virtual Claude transcript payload preparation and embedded Node.js read-only overlay preload.
 
 Keep sibling modules free of cyclic dependencies:
@@ -60,7 +60,7 @@ Select `<session_id>.pb` over `<session_id>.db` only when `.pb` exists and its m
 Keep existing bridge files on transient I/O errors (`WouldBlock`, `Interrupted`, or Windows `os error 32`) and SQLite busy errors.
 Remove stale bridge files on permanent store or decode errors.
 
-Check `<temp_dir>/agy-ccline/<user_short_hash>/pb/<safe_session_key>.json` before opening `<session_id>.pb`.
+Check the schema `"v": 2` step cache at `<temp_dir>/agy-ccline/<user_short_hash>/pb/<safe_session_key>.json` before opening `<session_id>.pb`.
 On Windows `os error 32`, wait 2 ms and retry opening `<session_id>.pb` once.
 When `<session_id>.pb` has at least 28 bytes and a local key is available, decrypt with AES-256-CTR from the 12-byte nonce.
 Verify 28-byte empty payloads against the `J_0` counter block and decode protobuf fields strictly.
@@ -71,7 +71,7 @@ Discover the local `agy` executable in order: non-empty `AGY_BIN`, `PATH`, then 
 Propagate transient discovery I/O errors.
 Treat permanent discovery failures as absent keys so plaintext `.pb` files remain readable.
 Extract the 32-byte key from local Mach-O ARM64, PE32+ AMD64, or ELF64 AMD64 executables.
-Cache the key in `agy-key.json` with the executable path, byte size, and modification time.
+Cache the key in schema `"v": 1` `agy-key.json` with the executable path, byte size, and modification time.
 Never embed, commit, log, or print real key bytes in source, tests, errors, or reports.
 
 ## Statusline Payload and Bridge Contracts
@@ -92,11 +92,25 @@ Deduplicate bridge writes across `v`, `session`, `context`, `turn`, `tools`, and
 Skip quota buckets with `disabled: true` and require finite `remaining_fraction` values in `0.0..=1.0`.
 Treat an absent `remaining_fraction` as `0.0` (`100.0%` used) only when `remaining_amount` is absent and `reset_in_seconds > 0`.
 Insert `thinking: {"enabled": true}` when `thinking` is absent and `effort.level` or thinking output tokens exist, while preserving explicit values.
-Populate `prompt_cache.recache_tokens_if_cold` with latest turn `input + cached` tokens, or `null` immediately after a compaction checkpoint.
 
-Derive `total_input_tokens` from raw full-window input and keep `context_window_size` as full model capacity.
-Read `gen_metadata` whenever bridge output or session context needs it, including runs without `ccline`.
-When `max_context_tokens > 0` exists, measure `used_percentage`, `remaining_percentage`, and `bridge.context.window` against `max_context_tokens`.
+Treat only completed checkpoints (`step_type = 23, status = 3`) as compaction checkpoints.
+Increment `expected_rebuilds` on the next qualifying completed planner request.
+Count cleared, canceled, or failed checkpoints (`step_type = 23, status = 5..=7`) toward session usage without resetting cache-miss state.
+Populate `prompt_cache.recache_tokens_if_cold` with the latest turn `input + cached` tokens, or `null` right after a completed compaction checkpoint.
+
+Before forwarding `"2.1.336"`, parse `major.minor.patch` before any `-` or `+` suffix and check `>= 1.5.30`.
+For older, missing, or unparsable `version` values, compute `total_input_tokens = round(used_percentage / 100 * context_window_size)` from nonnegative usage and positive raw size.
+Otherwise on that legacy branch, read current tokens from `total_input_tokens` or `current_usage` without writing `total_input_tokens`.
+For `agy >= 1.5.30`, read current tokens from `total_input_tokens` or `current_usage` without writing `total_input_tokens`.
+On positive `agy >= 1.5.30` pairs with raw size, infer the limit from positive `min(round(total_input_tokens * 100 / used_percentage), context_window_size)`.
+Otherwise use `max_context_tokens` when raw `context_window_size` is absent or at least `max_context_tokens`.
+
+Read `gen_metadata` whenever bridge output or session context needs the context breakdown, including runs without `ccline`.
+When an active limit or `max_context_tokens` narrows or supplies `context_window_size`, write that window to `context_window_size`.
+Use that same active window in `bridge.context.window` whenever session data emits `bridge.context`.
+Omit `bridge.context.threshold` when a positive `agy >= 1.5.30` limit equals raw `context_window_size`.
+Recompute `used_percentage` and `remaining_percentage` within `0.0..=100.0` whenever an active sub-capacity limit and token count exist.
+Clamp `agy >= 1.5.30` `used_percentage` values above `100.0` to `100.0` with `remaining_percentage` set to `0.0`.
 
 ## Comments and Documentation
 

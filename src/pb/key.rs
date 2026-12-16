@@ -58,7 +58,7 @@ pub(super) fn resolve_key(
     if use_cache {
         if let (Some(user_root), Some(fingerprint)) = (user_root, fingerprint) {
             if let Some(value) = read_cache_json(&user_root.join("agy-key.json")) {
-                if validate_cache_header(&value, &binary, fingerprint) {
+                if validate_cache_header(&value, 1, &binary, fingerprint) {
                     let key_hex = value.get("key_hex").and_then(Value::as_str).unwrap_or("");
                     if let Some(key) = hex_decode_32(key_hex) {
                         return Ok(Some((key, true)));
@@ -71,7 +71,7 @@ pub(super) fn resolve_key(
         Ok(key) => {
             if let Some(user_root) = user_root {
                 if let Some(fingerprint) = file_fingerprint(&metadata) {
-                    let mut value = cache_header(&binary, fingerprint);
+                    let mut value = cache_header(1, &binary, fingerprint);
                     value.insert("key_hex".to_owned(), json!(hex_encode(&key)));
                     let _ = crate::write_json_atomic(
                         &user_root.join("agy-key.json"),
