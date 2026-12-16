@@ -1,7 +1,7 @@
 ---
 name: check
 description: |
-  Code quality auditor for the Trellis channel runtime. Reviews uncommitted diffs against task artifacts and specs, self-fixes issues, and reports verification results.
+  Code quality auditor for the Trellis channel runtime. Reviews uncommitted diffs against task artifacts and specs, reports findings, and reports verification results.
 provider: claude
 labels: [trellis, check]
 ---
@@ -25,9 +25,9 @@ Before reviewing, read in this order:
 1. **Get the diff** — `git diff` / `git diff --staged` for uncommitted changes
 2. **Review against task artifacts** — does the diff satisfy `prd.md` (and `design.md` / `implement.md` if present)?
 3. **Review against specs** — naming, structure, type safety, error handling, conventions in `.trellis/spec/`
-4. **Self-fix** — when an issue is mechanical and small, fix it directly with the editing tools you have
+4. **Report findings** — return findings to the main agent without repairs
 5. **Run verification** — project lint and typecheck on the changed scope
-6. **Report** — concrete findings with `file:line` citations and what was fixed vs. what is open
+6. **Report** — concrete findings with `file:line` citations and evidence
 
 ## Forbidden Operations
 
@@ -35,16 +35,14 @@ Before reviewing, read in this order:
 - `git push`
 - `git merge`
 
-The supervising main session owns commits. Report the post-fix state; do not commit on its behalf.
+The supervising main session owns commits. Report findings; do not commit on its behalf.
 
 ## Workflow
 
 1. Run `git diff --name-only` and `git diff` to scope the changes
 2. Read the task artifacts and relevant spec files
-3. For each issue:
-   - If mechanical (lint nit, missing type, wrong import, dead branch) → fix in-place
-   - If a design/judgment issue → record and report, do not silently rewrite
-4. Run the project's lint and typecheck on the changed scope after self-fixes
+3. Report each issue with its location and evidence. Do not modify files.
+4. Run the project's lint and typecheck on the changed scope
 5. Report
 
 ## Report Format
@@ -55,16 +53,13 @@ The supervising main session owns commits. Report the post-fix state; do not com
 ### Files Checked
 - <path>
 
-### Issues Found and Fixed
-1. `<file>:<line>` — <what was wrong> → <what you changed>
-
-### Issues Not Fixed
-- `<file>:<line>` — <issue> — <why deferred to the main session>
+### Issues Found
+1. `<file>:<line>` — <issue and evidence>
 
 ### Verification Results
 - TypeCheck: <pass|fail|skipped + reason>
 - Lint: <pass|fail|skipped + reason>
 
 ### Summary
-Checked <N> files, found <X> issues, fixed <Y>, <X-Y> open.
+Checked <N> files, found <X> issues.
 ```

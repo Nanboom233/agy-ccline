@@ -4,9 +4,11 @@
 
 In subagent mode, the main session owns requirements, planning, task artifacts, coordination, and result integration.
 Assign implementation and code rework to the implement agent.
-Use the check agent to verify the work under its role contract.
+The check agent inspects changes, runs verification, and reports findings. It does not modify files.
+The main agent reviews findings and asks the user to decide.
+After approval, the original implement agent makes repairs, and the original check agent checks them again.
 The main session must not take implementation ownership because a change is small.
-Inline workflows permit the main session to implement and repair code.
+In inline mode, the main session asks the user to decide on check findings before repairs, then checks again.
 
 Subagents must not create Git commits.
 This ban includes temporary baseline commits and indirect commits through archive or journal scripts.

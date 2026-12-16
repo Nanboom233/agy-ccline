@@ -38,7 +38,7 @@ Read the specific guideline files referenced — the index is a pointer, not the
 
 ## Step 3: Run Project Checks
 
-Run the project's lint, type-check, and test commands. Fix any failures before proceeding.
+Run the project's lint, type-check, and test commands. Report failures without repairs.
 
 ## Step 4: Review Against Checklist
 
@@ -52,7 +52,7 @@ Run the project's lint, type-check, and test commands. Fix any failures before p
 
 ### Test Coverage
 
-- [ ] Affected behavior and concrete defects have valid test coverage? Add tests only for actual gaps.
+- [ ] Affected behavior and concrete defects have valid test coverage? Report actual gaps.
 - [ ] Bug fix → regression test added?
 - [ ] Changed behavior → existing tests updated?
 
@@ -60,7 +60,7 @@ Run the project's lint, type-check, and test commands. Fix any failures before p
 
 - [ ] Does `.trellis/spec/` need updates? (new patterns, conventions, lessons learned)
 
-> "If I fixed a bug or discovered something non-obvious, should I document it so future me won't hit the same issue?" → If YES, update the relevant spec doc.
+Report missing or outdated spec guidance without modifying spec files.
 
 ### Scope Discipline
 
@@ -101,11 +101,9 @@ Skip this step if your change is confined to a single layer.
 
 ---
 
-## Step 6: Report and Fix
+## Step 6: Report
 
-Report every violation you find. Then:
-
-- Mechanical and local (lint nit, missing type, wrong import, dead branch, failing assertion) → fix in place, then re-run project checks.
-- Design or judgment (naming a shared concept, moving a module boundary, changing a public interface, reassigning where behavior lives) → record the evidence and your recommendation, and stop. Do not rewrite it silently.
-
-If a fix would touch files outside the current task's scope, say so and stop instead of widening the change.
+Report findings and verification results. Do not modify files.
+The main agent reviews findings and asks the user to decide.
+In subagent mode, resume the original implement agent for approved repairs, then the original check agent for recheck.
+In inline mode, the main agent makes approved repairs and checks again.

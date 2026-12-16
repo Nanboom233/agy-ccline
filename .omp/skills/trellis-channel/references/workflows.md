@@ -69,7 +69,10 @@ trellis channel messages cr-foo --kind message --from check --tag final_answer
 
 For implement work, use `--agent implement` and send an implementation brief.
 For check work, include the exact diff scope, relevant specs, and validation
-already run.
+already run. The check worker reports findings without repairs.
+
+The main agent reviews findings and asks the user to decide.
+After approval, the original implement agent makes repairs, and the original check agent checks them again.
 
 ## Pattern C: Parallel Reviewers
 
