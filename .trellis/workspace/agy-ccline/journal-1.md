@@ -206,3 +206,25 @@ Implemented statusline parity mappings, auto-compact context percentages, and th
 ### Status
 
 [OK] **Completed**
+
+
+## Session 9: Two-branch agy 1.5.30 context limits and checkpoint status accounting
+<!-- trellis-session: v=2 fp=43cc25ff098199e1 -->
+
+**Date**: 2026-12-16
+**Task**: Two-branch agy 1.5.30 context limits and checkpoint status accounting
+**Branch**: `main`
+
+### Summary
+
+Align agy >= 1.5.30 context windows to inferred auto-compact limits while keeping < 1.5.30 scaling. Count only completed checkpoints as compactions, bump .pb step caches to v2, and record possible-input testing rules.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `d240c96` | fix(statusline)!: align agy 1.5.30 context limits and checkpoint counts |
+
+### Status
+
+[OK] **Completed**
